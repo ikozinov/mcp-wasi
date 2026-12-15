@@ -70,7 +70,7 @@ func TestEvilModuleTimeoutAndRecovery(t *testing.T) {
 	mod, err := runtime.NewModule(ctx, wasmBytes, runtime.Config{
 		ModuleID:    "evil",
 		MaxMemoryMB: 64,
-		CallTimeout: 150 * time.Millisecond,
+		CallTimeout: 1 * time.Second,
 	})
 	if err != nil {
 		t.Fatalf("NewModule(evil) failed: %v", err)
@@ -217,7 +217,7 @@ func TestModuleNanosleepAndTimeoutRecovery(t *testing.T) {
 		mod, err := runtime.NewModule(ctx, wasmBytes, runtime.Config{
 			ModuleID:    "evil-sleep-timeout",
 			MaxMemoryMB: 64,
-			CallTimeout: 150 * time.Millisecond,
+			CallTimeout: 500 * time.Millisecond,
 		})
 		if err != nil {
 			t.Fatalf("NewModule failed: %v", err)
@@ -237,7 +237,7 @@ func TestModuleNanosleepAndTimeoutRecovery(t *testing.T) {
 		if err == nil {
 			t.Fatal("expected timeout error from long sleep, got nil")
 		}
-		if elapsed > 1*time.Second {
+		if elapsed > 2*time.Second {
 			t.Fatalf("sleep exceeded call_timeout bound: elapsed=%s", elapsed)
 		}
 

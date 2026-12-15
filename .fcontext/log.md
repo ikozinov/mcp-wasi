@@ -9,6 +9,15 @@ tags: [changelog, decisions, history]
 
 # Changelog — `mcp-wasi`
 
+## 2026-12-15 (Доработка #11) — Спецификация подсистемы мидлварей (`ADR-007`, `REQ-007`: `TASK-020`..`TASK-023`)
+
+- По результатам дизайн-интервью (`/grill-me`) подготовлены [ADR-007](./_topics/adr-007-middleware-subsystem.md), спецификация [REQ-007](./_requirements/docs/REQ-007.md) и декомпозиция `TASK-020`..`TASK-023` для ядра подсистемы мидлварей (готового к подключению диалектного `mw-sqlguard` в следующей спецификации):
+  - **Гибридная модель, формат `.mcpwm` и строго обязательный `kind`:** отдельный подписанный (Ed25519) артефакт `.mcpwm` (`manifest.yaml` с `kind: "middleware"`, `manifest.sig`, `module.wasm` и опциональный подписанный `config.json`) + встроенные Go-мидлвари (`builtin:`) за общим интерфейсом хоста; осознанный breaking change — `kind` (`"tool"` для `.mcpw`, `"middleware"` для `.mcpwm`) строго обязателен во всех манифестах и OCI `ArtifactConfig` без legacy-фоллбэка; отдельные OCI media types (`application/vnd.mcpwm.*`) и расширение CLI `pack`/`verify`/`push`/`pull`/`inspect`.
+  - **Zero I/O, ленивый `Warm Instance Pool`, `--eager-init` и горячее обновление:** строгий Zero I/O & Zero Secrets в Core (`wasmlint.CheckMiddleware` разрешает только `mcpwasi.log`); пул `wazero` Reactor-инстансов ленив по умолчанию (`init_mode: "lazy"`, `min_warm: 0`, вытеснение по `idle_timeout: "5m"`, масштабирование до `pool_size`, `recycle_memory_mb`, poisoning, graceful drain); static pre-flight на холодном старте всегда `fail-closed`, а для CI / humanless agent loops добавлен переключатель `init_mode: "eager"` / CLI `--eager-init` (плюс `verify --probe`), принудительно проверяющий `mw_describe` + `mw_init` на старте; in-place обновление `.mcpwm` через `OnCallStatTrigger` с `keep-previous`.
+  - **Uniform Onion Pipeline, `REQ-006` и отсутствие `override_tool`:** инварианты `REQ-006` (скоупы и clamping `ToolAnnotations`) строго приоритетны над `filter_tools`; `override_tool` сознательно исключено из v1; единообразная раскрутка внешних `post_call` (`k-1..1`) при всех терминальных исходах `pre_call` (`respond`, `deny`, `approval_required`/`approval_rejected`, `mw_error`); `require_approval` разрешён только в `pre_call` (в Core дефолтный `FailClosedApprovalHandler` возвращает `APPROVAL_REQUIRED`).
+  - **Конфигурация, `State Store` и `taints`:** секции `context:` (статические дефолты + opt-in `trusted_headers`), `middlewares:` и упорядоченный `pipeline:` с динамическим `match.args`; `Namespaced State Store` по `(session_id, instance_id)` (в stateless HTTP — эфемерный на 1 вызов), квоты через `failure_policy`, строго монотонные `taints`; pluggable интерфейсы `ApprovalHandler`, `AuditSink` (`SlogAuditSink`), `ResponseCache` (с ключом по `Fingerprint()` мидлварей), `WorkspaceSpillStore`.
+  - **Референсы Core:** `builtin: kill_switch`, `examples/mw-dry-run` (`.mcpwm`) и фикстура `evil-mw`.
+
 ## 2026-12-15 (Доработка #10) — Реализация контроля доступа к тулам (`ADR-006`, `REQ-006`: `TASK-017`..`TASK-019`)
 
 - Выполнены и верифицированы все задачи `TASK-017`..`TASK-019` по [REQ-006](./_requirements/docs/REQ-006.md):

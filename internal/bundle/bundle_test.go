@@ -464,6 +464,7 @@ func TestManifestToolScopesValidation(t *testing.T) {
 
 	t.Run("accepts valid sorted tool scopes", func(t *testing.T) {
 		raw, packErr := packWithManifest(t, `schema_version: "1"
+kind: "tool"
 name: "test"
 version: "1.0.0"
 abi_version: 1
@@ -501,10 +502,187 @@ capabilities:
 	}
 	for _, tc := range invalidCases {
 		t.Run(tc.name, func(t *testing.T) {
-			man := "schema_version: \"1\"\nname: \"test\"\nversion: \"1.0.0\"\nabi_version: 1\ncapabilities:\n  tools:\n    scopes:\n" + tc.scopes + "\n"
+			man := "schema_version: \"1\"\nkind: \"tool\"\nname: \"test\"\nversion: \"1.0.0\"\nabi_version: 1\ncapabilities:\n  tools:\n    scopes:\n" + tc.scopes + "\n"
 			if _, packErr := packWithManifest(t, man); packErr == nil || !strings.Contains(packErr.Error(), tc.wantSub) {
 				t.Fatalf("expected error containing %q, got: %v", tc.wantSub, packErr)
 			}
 		})
 	}
+}
+
+func TestMandatoryManifestKindAndMiddlewareBundle(t *testing.T) {
+	t.Parallel()
+
+	dir := t.TempDir()
+	privPath, pubPath, err := bundle.GenerateKeyPair(dir, "mw-key")
+	if err != nil {
+		t.Fatalf("GenerateKeyPair: %v", err)
+	}
+	priv, err := bundle.LoadPrivateKey(privPath)
+	if err != nil {
+		t.Fatalf("LoadPrivateKey: %v", err)
+	}
+	pub, err := bundle.LoadPublicKeyFile(pubPath)
+	if err != nil {
+		t.Fatalf("LoadPublicKeyFile: %v", err)
+	}
+	trusted := map[string]ed25519.PublicKey{"mw-key": pub}
+
+	wasmPath := filepath.Join(dir, "dummy.wasm")
+	if wErr := os.WriteFile(wasmPath, []byte("\x00asm\x01\x00\x00\x00"), 0o600); wErr != nil {
+		t.Fatal(wErr)
+	}
+
+	t.Run("tool Pack rejects empty kind and middleware kind", func(t *testing.T) {
+		for _, tc := range []struct {
+			name string
+			man  string
+		}{
+			{"empty kind", "schema_version: \"1\"\nname: \"t\"\nversion: \"1.0.0\"\nabi_version: 1\n"},
+			{"middleware kind", "schema_version: \"1\"\nkind: \"middleware\"\nname: \"t\"\nversion: \"1.0.0\"\nabi_version: 1\n"},
+		} {
+			manPath := filepath.Join(dir, tc.name+".yaml")
+			_ = os.WriteFile(manPath, []byte(tc.man), 0o600)
+			if _, pErr := bundle.Pack(bundle.PackOptions{
+				WasmPath:     wasmPath,
+				ManifestPath: manPath,
+				PrivateKey:   priv,
+				KeyID:        "mw-key",
+				OutPath:      filepath.Join(dir, tc.name+".mcpw"),
+			}); pErr == nil {
+				t.Fatalf("%s: expected Pack to reject", tc.name)
+			}
+		}
+	})
+
+	mwManPath := filepath.Join(dir, "mw-manifest.yaml")
+	mwMan := `schema_version: "1"
+kind: "middleware"
+name: "mw-dry-run"
+version: "1.0.0"
+abi_version: 1
+middleware:
+  hooks:
+    - "pre_call"
+    - "post_call"
+  default_failure_policy: "fail_closed"
+capabilities:
+  resources:
+    recommended_memory_mb: 64
+`
+	if wErr := os.WriteFile(mwManPath, []byte(mwMan), 0o600); wErr != nil {
+		t.Fatal(wErr)
+	}
+
+	t.Run("pack and verify .mcpwm without config.json", func(t *testing.T) {
+		outPath := filepath.Join(dir, "no-cfg.mcpwm")
+		m, pErr := bundle.PackMiddleware(bundle.PackMiddlewareOptions{
+			WasmPath:     wasmPath,
+			ManifestPath: mwManPath,
+			PrivateKey:   priv,
+			KeyID:        "mw-key",
+			OutPath:      outPath,
+		})
+		if pErr != nil {
+			t.Fatalf("PackMiddleware: %v", pErr)
+		}
+		if m.ConfigSHA256 != "" {
+			t.Fatalf("expected empty ConfigSHA256, got %q", m.ConfigSHA256)
+		}
+		raw, rErr := os.ReadFile(outPath)
+		if rErr != nil {
+			t.Fatal(rErr)
+		}
+		b, vErr := bundle.OpenAndVerifyMiddleware(raw, trusted)
+		if vErr != nil {
+			t.Fatalf("OpenAndVerifyMiddleware: %v", vErr)
+		}
+		if len(b.ConfigJSON) != 0 {
+			t.Fatalf("expected empty ConfigJSON, got %s", b.ConfigJSON)
+		}
+		// Reject loading .mcpwm as .mcpw tool bundle.
+		if _, toolErr := bundle.OpenAndVerify(raw, trusted); toolErr == nil {
+			t.Fatal("expected OpenAndVerify (.mcpw) to reject .mcpwm archive")
+		}
+		if _, anyErr := bundle.OpenAndVerifyAny(raw, trusted); anyErr != nil {
+			t.Fatalf("OpenAndVerifyAny: %v", anyErr)
+		}
+	})
+
+	t.Run("pack and verify .mcpwm with signed config.json and tamper detection", func(t *testing.T) {
+		cfgPath := filepath.Join(dir, "config.json")
+		if wErr := os.WriteFile(cfgPath, []byte(`{"enabled":true,"prefix":"[DRY] "}`), 0o600); wErr != nil {
+			t.Fatal(wErr)
+		}
+		outPath := filepath.Join(dir, "with-cfg.mcpwm")
+		m, pErr := bundle.PackMiddleware(bundle.PackMiddlewareOptions{
+			WasmPath:     wasmPath,
+			ManifestPath: mwManPath,
+			ConfigPath:   cfgPath,
+			PrivateKey:   priv,
+			KeyID:        "mw-key",
+			OutPath:      outPath,
+		})
+		if pErr != nil {
+			t.Fatalf("PackMiddleware: %v", pErr)
+		}
+		if m.ConfigSHA256 == "" {
+			t.Fatal("expected non-empty ConfigSHA256")
+		}
+		raw, _ := os.ReadFile(outPath)
+		b, vErr := bundle.OpenAndVerifyMiddleware(raw, trusted)
+		if vErr != nil {
+			t.Fatalf("OpenAndVerifyMiddleware: %v", vErr)
+		}
+		if string(b.ConfigJSON) != `{"enabled":true,"prefix":"[DRY] "}` {
+			t.Fatalf("unexpected ConfigJSON: %s", b.ConfigJSON)
+		}
+
+		// Tamper config.json inside the tar while keeping original signed manifest.yaml + manifest.sig.
+		files := extractTarMap(t, raw)
+		tampered := buildCustomTarGz(t, []struct {
+			name     string
+			data     []byte
+			typeflag byte
+			linkname string
+		}{
+			{name: "manifest.yaml", data: files["manifest.yaml"]},
+			{name: "manifest.sig", data: files["manifest.sig"]},
+			{name: "module.wasm", data: files["module.wasm"]},
+			{name: "config.json", data: []byte(`{"enabled":false}`)},
+		})
+		if _, tErr := bundle.OpenAndVerifyMiddleware(tampered, trusted); tErr == nil || !strings.Contains(tErr.Error(), "config.json sha256 mismatch") {
+			t.Fatalf("expected config.json sha256 mismatch, got: %v", tErr)
+		}
+	})
+
+	t.Run("rejects .mcpw loaded as .mcpwm and rejects Zero I/O violations", func(t *testing.T) {
+		toolRaw, toolPub, _ := packHelloBundle(t)
+		if _, err := bundle.OpenAndVerifyMiddleware(toolRaw, map[string]ed25519.PublicKey{"test-key": toolPub}); err == nil {
+			t.Fatal("expected OpenAndVerifyMiddleware to reject .mcpw tool bundle")
+		}
+
+		for _, tc := range []struct {
+			name string
+			caps string
+		}{
+			{"http domains", "  http:\n    domains: [\"example.com\"]\n"},
+			{"secrets", "  secrets:\n    expose_to_guest: [\"KEY\"]\n"},
+			{"fs mounts", "  fs:\n    mounts:\n      - guest_path: \"/tmp\"\n        mode: \"ro\"\n"},
+			{"tools scopes", "  tools:\n    scopes: [\"read\"]\n"},
+		} {
+			badManPath := filepath.Join(dir, "bad-cap-"+tc.name+".yaml")
+			badMan := "schema_version: \"1\"\nkind: \"middleware\"\nname: \"mw\"\nversion: \"1.0.0\"\nabi_version: 1\nmiddleware:\n  hooks: [\"pre_call\"]\ncapabilities:\n" + tc.caps
+			_ = os.WriteFile(badManPath, []byte(badMan), 0o600)
+			if _, pErr := bundle.PackMiddleware(bundle.PackMiddlewareOptions{
+				WasmPath:     wasmPath,
+				ManifestPath: badManPath,
+				PrivateKey:   priv,
+				KeyID:        "mw-key",
+				OutPath:      filepath.Join(dir, "bad-"+tc.name+".mcpwm"),
+			}); pErr == nil {
+				t.Fatalf("%s: expected Zero I/O rejection", tc.name)
+			}
+		}
+	})
 }

@@ -263,12 +263,20 @@ func printInspectHuman(w io.Writer, res oci.InspectResult) {
 	_, _ = fmt.Fprintf(w, "ManifestDigest:  %s\n", res.ManifestDigest)
 	_, _ = fmt.Fprintf(w, "LayerDigest:     %s\n", res.LayerDigest)
 	_, _ = fmt.Fprintf(w, "LayerSize:       %d\n", res.LayerSize)
+	_, _ = fmt.Fprintf(w, "Kind:            %s\n", res.Config.Kind)
 	_, _ = fmt.Fprintf(w, "Name:            %s\n", res.Config.Name)
 	_, _ = fmt.Fprintf(w, "Version:         %s\n", res.Config.Version)
 	_, _ = fmt.Fprintf(w, "SchemaVersion:   %s\n", res.Config.SchemaVersion)
 	_, _ = fmt.Fprintf(w, "ABIVersion:      %d\n", res.Config.ABIVersion)
 	_, _ = fmt.Fprintf(w, "BuiltAt:         %s\n", res.Config.BuiltAt)
 	_, _ = fmt.Fprintf(w, "WasmSHA256:      %s\n", res.Config.WasmSHA256)
+	if res.Config.ConfigSHA256 != "" {
+		_, _ = fmt.Fprintf(w, "ConfigSHA256:    %s\n", res.Config.ConfigSHA256)
+	}
+	if res.Config.Middleware != nil {
+		_, _ = fmt.Fprintf(w, "Middleware:      hooks=%v default_failure_policy=%s\n",
+			res.Config.Middleware.Hooks, res.Config.Middleware.DefaultFailurePolicy)
+	}
 	_, _ = fmt.Fprintf(w, "Signature:       key_id=%s algorithm=%s (unverified metadata; run mcp-wasi verify to validate signature)\n",
 		res.Config.Signature.KeyID, res.Config.Signature.Algorithm)
 

@@ -29,6 +29,8 @@ components:
     in: cmd/**
   mcphost:
     in: internal/mcphost
+  middleware:
+    in: internal/middleware
   updater:
     in: internal/updater
   runtime:
@@ -53,6 +55,8 @@ components:
     in: internal/testutil
   guest:
     in: sdk/guest
+  mw_sdk:
+    in: sdk/middleware
   wasmhttp:
     in: sdk/guest/wasmhttp
   e2e:
@@ -62,6 +66,7 @@ deps:
   cmd:
     mayDependOn:
       - mcphost
+      - middleware
       - updater
       - runtime
       - httpbridge
@@ -85,6 +90,7 @@ deps:
   mcphost:
     mayDependOn:
       - mcphost
+      - middleware
       - updater
       - bundle
       - policy
@@ -94,6 +100,18 @@ deps:
       - testutil
     canUse:
       - mcp-go
+  middleware:
+    mayDependOn:
+      - middleware
+      - abi
+      - bundle
+      - wasmlint
+      - policy
+      - dlp
+      - updater
+      - testutil
+    canUse:
+      - wazero
   updater:
     mayDependOn:
       - updater
@@ -153,6 +171,9 @@ deps:
     mayDependOn:
       - dlp
       - abi
+  abi:
+    mayDependOn:
+      - abi
   testutil:
     mayDependOn:
       - testutil
@@ -161,6 +182,10 @@ deps:
       - abi
   guest:
     mayDependOn:
+      - abi
+  mw_sdk:
+    mayDependOn:
+      - mw_sdk
       - abi
   wasmhttp:
     mayDependOn:

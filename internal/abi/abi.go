@@ -70,6 +70,7 @@ type ToolSpec struct {
 	InputSchema    json.RawMessage  `json:"input_schema"`
 	Scopes         []string         `json:"scopes,omitempty"`
 	OptionalScopes []string         `json:"optional_scopes,omitempty"`
+	Tags           []string         `json:"tags,omitempty"`
 	Annotations    *ToolAnnotations `json:"annotations,omitempty"`
 }
 

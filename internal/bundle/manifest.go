@@ -3,18 +3,36 @@ package bundle
 // SchemaVersion is the supported manifest schema version.
 const SchemaVersion = "1"
 
-// SupportedAlgorithm is the signature algorithm for .mcpw bundles.
+// SupportedAlgorithm is the signature algorithm for .mcpw and .mcpwm bundles.
 const SupportedAlgorithm = "ed25519"
 
-// Manifest describes a signed .mcpw module bundle (manifest.yaml).
+// Bundle manifest kinds.
+const (
+	KindTool       = "tool"
+	KindMiddleware = "middleware"
+)
+
+// MaxConfigJSONBytes caps optional config.json inside a .mcpwm bundle (1 MiB).
+const MaxConfigJSONBytes int64 = 1 * 1024 * 1024
+
+// Manifest describes a signed .mcpw or .mcpwm module bundle (manifest.yaml).
 type Manifest struct {
-	SchemaVersion string       `yaml:"schema_version"`
-	Name          string       `yaml:"name"`
-	Version       string       `yaml:"version"`
-	ABIVersion    uint32       `yaml:"abi_version"`
-	WasmSHA256    string       `yaml:"wasm_sha256"`
-	BuiltAt       string       `yaml:"built_at"`
-	Capabilities  Capabilities `yaml:"capabilities,omitempty"`
+	SchemaVersion string          `yaml:"schema_version"`
+	Kind          string          `yaml:"kind"`
+	Name          string          `yaml:"name"`
+	Version       string          `yaml:"version"`
+	ABIVersion    uint32          `yaml:"abi_version"`
+	WasmSHA256    string          `yaml:"wasm_sha256"`
+	ConfigSHA256  string          `yaml:"config_sha256,omitempty"`
+	BuiltAt       string          `yaml:"built_at"`
+	Middleware    *MiddlewareSpec `yaml:"middleware,omitempty"`
+	Capabilities  Capabilities    `yaml:"capabilities,omitempty"`
+}
+
+// MiddlewareSpec declares middleware hooks and default failure policy in .mcpwm manifest.yaml.
+type MiddlewareSpec struct {
+	Hooks                []string `yaml:"hooks"`
+	DefaultFailurePolicy string   `yaml:"default_failure_policy,omitempty"`
 }
 
 // Capabilities declares all host permissions required or optionally used by the module.

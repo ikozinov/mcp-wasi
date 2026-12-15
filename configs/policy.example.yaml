@@ -196,3 +196,57 @@ modules:
       max_memory_mb: 128
       call_timeout: "60s"
       max_http_response_mb: 32
+
+# Optional Middleware Subsystem configuration (context, defaults.middleware, middlewares, pipeline)
+# context:
+#   defaults:
+#     tenant_id: "local"
+#     subject: "developer"
+#     roles: ["developer"]
+#     model_tier: "internal"
+#   trusted_headers:
+#     enabled: false
+#     tenant_id: "X-MCP-Tenant-ID"
+#     subject: "X-MCP-Subject"
+#     roles: "X-MCP-Roles"
+#     model_tier: "X-MCP-Model-Tier"
+#   state:
+#     max_state_bytes: 65536
+#     max_state_keys: 256
+#     max_taints: 64
+#     session_idle_ttl: "30m"
+#
+# defaults:
+#   middleware:
+#     init_mode: "lazy"         # "lazy" (default) | "eager" (or CLI --eager-init)
+#     min_warm: 0
+#     pool_size: 4
+#     idle_timeout: "5m"
+#     max_memory_mb: 64
+#     recycle_memory_mb: 32
+#     call_timeout: "500ms"
+#     drain_timeout: "10s"
+#
+# middlewares:
+#   kill_switch:
+#     builtin: "kill_switch"
+#     failure_policy: "fail_closed"
+#     config:
+#       read_only: false
+#   dry_run:
+#     bundle: "../dist/mw-dry-run.mcpwm"
+#     failure_policy: "fail_closed"
+#     config:
+#       enabled: true
+#       prefix: "[DRY-RUN] "
+#
+# pipeline:
+#   - middleware: "kill_switch"
+#     instance_id: "global_kill_switch"
+#     match:
+#       scopes: ["*:write", "*:delete", "admin"]
+#   - middleware: "dry_run"
+#     instance_id: "confl_dry_run"
+#     match:
+#       modules: ["confluence"]
+#       scopes: ["*:write", "*:delete"]

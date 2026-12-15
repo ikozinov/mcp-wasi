@@ -128,6 +128,28 @@ modules:
 - **Adaptive guarded tools (`OptionalScopes`):** tools like `snowflake-mcp`'s `execute_query` declare `Scopes: ["query:read"]` and `OptionalScopes: ["query:write"]`. The host passes `granted_scopes` into `mcp_init` / `mcp_call_tool` and computes `mcp.ToolAnnotation` (`readOnlyHint`, `destructiveHint`) with strict host-side clamping.
 - **Module author conventions:** use `read`/`<resource>:read`, `write`/`<resource>:write`, `delete`/`<resource>:delete`, or `admin`/`<resource>:<action>` in lowercase `snake_case` (regex `^[a-z][a-z0-9_-]*(:[a-z][a-z0-9_-]*)?$`, max 128 bytes).
 
+### Middleware Subsystem (`.mcpwm` + Go Built-ins, Onion Pipeline, `Warm Instance Pool`)
+
+`mcp-wasi` supports an ordered **Onion Pipeline** of cross-cutting interceptors (`filter_tools`, `pre_call`, `post_call`) implemented either as **built-in Go middlewares** (`builtin: kill_switch`) or isolated, Ed25519-signed **Wasm middlewares (`.mcpwm`)** built on `sdk/middleware`:
+
+- **Signed `.mcpwm` Bundles & Strict Zero I/O:** `.mcpwm` archives (`manifest.yaml` with `kind: "middleware"`, `manifest.sig`, `module.wasm`, and optional signed `config.json`) are verified by `wasmlint.CheckMiddleware` which permits **only** `mcpwasi.log` (no `http_request`, no `config_get`, no WASI FS mounts, no secrets).
+- **`Warm Instance Pool` (Lazy by Default):** by default (`init_mode: "lazy"`, `min_warm: 0`, `idle_timeout: "5m"`), middlewares run static pre-flight verification at startup with 0 Wasm memory allocated until first matched call, scaling up to `pool_size` with memory recycling (`recycle_memory_mb`), poisoning on trap/timeout/OOM, and `keep-previous` in-place hot-reload. Pass `--eager-init` on `run` / `serve` (or set `init_mode: "eager"`) to verify `mw_describe` + `mw_init` fail-closed at startup.
+- **Uniform Onion Pipeline & `Namespaced State Store`:** `pre_call` runs outer-to-inner with dynamic `match.args` evaluation; any terminal outcome (`respond`, `deny`, `approval_required`, `mw_error`) unwinds `post_call` on all outer entered middlewares with `call_origin`. Host `StateStore` isolates per-`(session_id, instance_id)` state with quotas, monotonic append-only `taints`, and ephemeral per-call state for stateless HTTP.
+- **`REQ-006` Invariant:** `filter_tools` runs *after* `Tool Scopes` filtering and re-applies host `readOnlyHint`/`destructiveHint` safety clamping.
+
+```bash
+# Pack & sign a .mcpwm middleware bundle with config.json
+bin/mcp-wasi pack --kind middleware \
+  --wasm ./dist/mw-dry-run.wasm \
+  --manifest ./examples/mw-dry-run/manifest.yaml \
+  --config ./examples/mw-dry-run/config.json \
+  --key ./keys/local-dev.key --key-id local-dev \
+  --out ./dist/mw-dry-run.mcpwm
+
+# Verify signature, Zero I/O wasmlint, and probe mw_describe + mw_init in wazero
+bin/mcp-wasi verify --bundle ./dist/mw-dry-run.mcpwm --policy ./configs/policy.example.yaml --probe
+```
+
 ## Distributing `.mcpw` via OCI Registries (GHCR / Docker Hub / Nexus / Harbor)
 
 Signed `.mcpw` bundles can be stored and distributed in any standard OCI Distribution v2 registry (`ghcr.io`, `docker.io`, Sonatype Nexus 3, Harbor, Artifactory, ECR/ACR/GAR) using an OCI 1.0-compatible single-layer profile (`application/vnd.mcpw.config.v1+json` + byte-identical `.mcpw` layer `application/vnd.mcpw.bundle.v1+tar+gzip`).

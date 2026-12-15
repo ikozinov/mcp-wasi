@@ -24,11 +24,14 @@ const (
 
 // Policy represents the parsed and validated host policy.yaml configuration.
 type Policy struct {
-	Version     string                    `yaml:"version"`
-	TrustedKeys map[string]TrustedKeySpec `yaml:"trusted_keys"`
-	Providers   []ProviderSpec            `yaml:"providers"`
-	Defaults    Defaults                  `yaml:"defaults"`
-	Modules     map[string]ModulePolicy   `yaml:"modules"`
+	Version     string                         `yaml:"version"`
+	TrustedKeys map[string]TrustedKeySpec      `yaml:"trusted_keys"`
+	Providers   []ProviderSpec                 `yaml:"providers"`
+	Context     ContextPolicy                  `yaml:"context,omitempty"`
+	Defaults    Defaults                       `yaml:"defaults"`
+	Modules     map[string]ModulePolicy        `yaml:"modules"`
+	Middlewares map[string]MiddlewareDefPolicy `yaml:"middlewares,omitempty"`
+	Pipeline    []PipelineStepPolicy           `yaml:"pipeline,omitempty"`
 
 	ResolvedKeys map[string]ed25519.PublicKey `yaml:"-"`
 }
@@ -42,15 +45,17 @@ type ProviderSpec struct {
 
 // Defaults sets global runtime limits and default tool access rules inherited by modules.
 type Defaults struct {
-	MaxMemoryMB       uint32      `yaml:"max_memory_mb"`
-	CallTimeout       string      `yaml:"call_timeout"`
-	DrainTimeout      string      `yaml:"drain_timeout"`
-	MaxHTTPResponseMB uint32      `yaml:"max_http_response_mb"`
-	Tools             ToolsPolicy `yaml:"tools"`
+	MaxMemoryMB       uint32                 `yaml:"max_memory_mb"`
+	CallTimeout       string                 `yaml:"call_timeout"`
+	DrainTimeout      string                 `yaml:"drain_timeout"`
+	MaxHTTPResponseMB uint32                 `yaml:"max_http_response_mb"`
+	Tools             ToolsPolicy            `yaml:"tools"`
+	Middleware        MiddlewareLimitsPolicy `yaml:"middleware,omitempty"`
 
-	CallTimeoutDuration  time.Duration        `yaml:"-"`
-	DrainTimeoutDuration time.Duration        `yaml:"-"`
-	EffectiveTools       EffectiveToolsPolicy `yaml:"-"`
+	CallTimeoutDuration  time.Duration             `yaml:"-"`
+	DrainTimeoutDuration time.Duration             `yaml:"-"`
+	EffectiveTools       EffectiveToolsPolicy      `yaml:"-"`
+	EffectiveMiddleware  EffectiveMiddlewareLimits `yaml:"-"`
 }
 
 // ModulePolicy defines the security sandbox and bindings for a single module slot.
@@ -58,6 +63,7 @@ type ModulePolicy struct {
 	Bundle     string                `yaml:"bundle"`
 	Enabled    *bool                 `yaml:"enabled"`
 	ToolPrefix *string               `yaml:"tool_prefix"`
+	Tags       []string              `yaml:"tags,omitempty"`
 	Config     map[string]ConfigSpec `yaml:"config"`
 	Secrets    map[string]SecretSpec `yaml:"secrets"`
 	HTTP       HTTPPolicy            `yaml:"http"`
@@ -202,6 +208,9 @@ func parseWithOptions(data []byte, baseDir string, opts LoadOptions) (*Policy, e
 	}
 	p.ResolvedKeys = keys
 
+	if err := resolveContextPolicy(&p.Context); err != nil {
+		return nil, err
+	}
 	if err := resolveDefaults(&p.Defaults); err != nil {
 		return nil, err
 	}
@@ -213,6 +222,12 @@ func parseWithOptions(data []byte, baseDir string, opts LoadOptions) (*Policy, e
 			return nil, modErr
 		}
 		p.Modules[id] = resolvedMod
+	}
+	if err := resolveAndValidateMiddlewareDefs(p.Middlewares, p.Defaults.EffectiveMiddleware, baseDir, homeDir); err != nil {
+		return nil, err
+	}
+	if err := resolveAndValidatePipeline(p.Pipeline, p.Middlewares); err != nil {
+		return nil, err
 	}
 	return &p, nil
 }
@@ -244,6 +259,11 @@ func resolveDefaults(d *Defaults) error {
 		return err
 	}
 	d.EffectiveTools = effTools
+	effMW, err := resolveMiddlewareLimits("defaults.middleware", d.Middleware, DefaultEffectiveMiddlewareLimits())
+	if err != nil {
+		return err
+	}
+	d.EffectiveMiddleware = effMW
 	return nil
 }
 

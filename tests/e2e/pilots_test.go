@@ -25,6 +25,7 @@ import (
 )
 
 const conflTestManifestV1 = `schema_version: "1"
+kind: "tool"
 name: "confl-mcp"
 version: "1.0.0"
 abi_version: 1
@@ -56,6 +57,7 @@ capabilities:
 `
 
 const conflTestManifestV2 = `schema_version: "1"
+kind: "tool"
 name: "confl-mcp"
 version: "1.0.1"
 abi_version: 1
@@ -87,6 +89,7 @@ capabilities:
 `
 
 const jiraTestManifest = `schema_version: "1"
+kind: "tool"
 name: "jira-mcp"
 version: "1.0.0"
 abi_version: 1

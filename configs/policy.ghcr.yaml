@@ -195,3 +195,29 @@ modules:
       max_memory_mb: 128
       call_timeout: "60s"
       max_http_response_mb: 32
+
+# Optional Middleware Subsystem configuration (context, middlewares, pipeline)
+# context:
+#   defaults:
+#     tenant_id: "local"
+#     subject: "developer"
+#     roles: ["developer"]
+#     model_tier: "internal"
+#   trusted_headers:
+#     enabled: false
+#
+# middlewares:
+#   kill_switch:
+#     builtin: "kill_switch"
+#     failure_policy: "fail_closed"
+#     config:
+#       read_only: false
+#   dry_run:
+#     bundle: "../dist/mw-dry-run.mcpwm"
+#     failure_policy: "fail_closed"
+#
+# pipeline:
+#   - middleware: "kill_switch"
+#   - middleware: "dry_run"
+#     match:
+#       scopes: ["*:write", "*:delete"]

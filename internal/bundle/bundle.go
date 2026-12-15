@@ -29,14 +29,16 @@ const (
 	fileManifestYAML = "manifest.yaml"
 	fileManifestSig  = "manifest.sig"
 	fileModuleWasm   = "module.wasm"
+	fileConfigJSON   = "config.json"
 )
 
-// Bundle holds a verified, unpacked .mcpw module archive in memory.
+// Bundle holds a verified, unpacked .mcpw or .mcpwm module archive in memory.
 type Bundle struct {
 	Manifest     Manifest
 	RawManifest  []byte
 	Signature    Signature
 	WasmBytes    []byte
+	ConfigJSON   []byte
 	BundleSHA256 string
 }
 
@@ -89,7 +91,7 @@ func Pack(opts PackOptions) (Manifest, error) {
 	if m.ABIVersion == 0 {
 		m.ABIVersion = abi.Version
 	}
-	if err = validateManifestFields(m); err != nil {
+	if err = validateToolManifestFields(m); err != nil {
 		return Manifest{}, err
 	}
 
@@ -101,26 +103,45 @@ func Pack(opts PackOptions) (Manifest, error) {
 		return Manifest{}, fmt.Errorf("marshal canonical manifest.yaml: %w", err)
 	}
 
-	sigBytes := ed25519.Sign(opts.PrivateKey, rawManifest)
-	sigDoc := Signature{
-		KeyID:           opts.KeyID,
-		Algorithm:       SupportedAlgorithm,
-		SignatureBase64: base64.StdEncoding.EncodeToString(sigBytes),
-	}
-	rawSig, err := yaml.Marshal(&sigDoc)
+	rawSig, err := signManifest(rawManifest, opts.PrivateKey, opts.KeyID)
 	if err != nil {
-		return Manifest{}, fmt.Errorf("marshal manifest.sig: %w", err)
+		return Manifest{}, err
 	}
 
-	if err = writeAtomicTarGz(opts.OutPath, rawManifest, rawSig, wasmBytes); err != nil {
+	entries := []tarEntry{
+		{name: fileManifestYAML, data: rawManifest, mode: 0o644},
+		{name: fileManifestSig, data: rawSig, mode: 0o644},
+		{name: fileModuleWasm, data: wasmBytes, mode: 0o644},
+	}
+	if err = writeAtomicTarGzEntries(opts.OutPath, entries); err != nil {
 		return Manifest{}, err
 	}
 	return m, nil
 }
 
-func writeAtomicTarGz(outPath string, rawManifest, rawSig, wasmBytes []byte) error {
+func signManifest(rawManifest []byte, privKey ed25519.PrivateKey, keyID string) ([]byte, error) {
+	sigBytes := ed25519.Sign(privKey, rawManifest)
+	sigDoc := Signature{
+		KeyID:           keyID,
+		Algorithm:       SupportedAlgorithm,
+		SignatureBase64: base64.StdEncoding.EncodeToString(sigBytes),
+	}
+	rawSig, err := yaml.Marshal(&sigDoc)
+	if err != nil {
+		return nil, fmt.Errorf("marshal manifest.sig: %w", err)
+	}
+	return rawSig, nil
+}
+
+type tarEntry struct {
+	name string
+	data []byte
+	mode int64
+}
+
+func writeAtomicTarGzEntries(outPath string, entries []tarEntry) error {
 	return writeAtomicStream(outPath, func(w io.Writer) error {
-		return writeTarGzStream(w, rawManifest, rawSig, wasmBytes)
+		return writeTarGzEntriesStream(w, entries)
 	})
 }
 
@@ -183,19 +204,9 @@ func writeAtomicStream(outPath string, writeFn func(io.Writer) error) error {
 	return nil
 }
 
-func writeTarGzStream(w io.Writer, rawManifest, rawSig, wasmBytes []byte) error {
+func writeTarGzEntriesStream(w io.Writer, entries []tarEntry) error {
 	gzw := gzip.NewWriter(w)
 	tw := tar.NewWriter(gzw)
-
-	entries := []struct {
-		name string
-		data []byte
-		mode int64
-	}{
-		{name: fileManifestYAML, data: rawManifest, mode: 0o644},
-		{name: fileManifestSig, data: rawSig, mode: 0o644},
-		{name: fileModuleWasm, data: wasmBytes, mode: 0o644},
-	}
 
 	now := time.Now().UTC()
 	for _, e := range entries {
@@ -237,7 +248,7 @@ func InspectUnverified(bundleBytes []byte) (*Bundle, error) {
 		return nil, errors.New("bundle is empty")
 	}
 
-	files, err := extractStrictTarGz(bundleBytes)
+	files, err := extractStrictTarGz(bundleBytes, false)
 	if err != nil {
 		return nil, err
 	}
@@ -251,7 +262,7 @@ func InspectUnverified(bundleBytes []byte) (*Bundle, error) {
 		return nil, err
 	}
 
-	manifest, err := parseAndValidateManifest(rawManifest)
+	manifest, err := parseAndValidateToolManifest(rawManifest)
 	if err != nil {
 		return nil, err
 	}
@@ -279,7 +290,7 @@ func OpenAndVerify(bundleBytes []byte, trustedKeys map[string]ed25519.PublicKey)
 		return nil, errors.New("no trusted keys configured")
 	}
 
-	files, err := extractStrictTarGz(bundleBytes)
+	files, err := extractStrictTarGz(bundleBytes, false)
 	if err != nil {
 		return nil, err
 	}
@@ -288,26 +299,12 @@ func OpenAndVerify(bundleBytes []byte, trustedKeys map[string]ed25519.PublicKey)
 	rawSig := files[fileManifestSig]
 	wasmBytes := files[fileModuleWasm]
 
-	var sig Signature
-	if uErr := yaml.Unmarshal(rawSig, &sig); uErr != nil {
-		return nil, fmt.Errorf("parse %s: %w", fileManifestSig, uErr)
-	}
-	if sig.Algorithm != SupportedAlgorithm {
-		return nil, fmt.Errorf("unsupported signature algorithm %q", sig.Algorithm)
-	}
-	pubKey, ok := trustedKeys[sig.KeyID]
-	if !ok || len(pubKey) != ed25519.PublicKeySize {
-		return nil, fmt.Errorf("untrusted or unknown key_id %q", sig.KeyID)
-	}
-	sigBytes, err := base64.StdEncoding.DecodeString(strings.TrimSpace(sig.SignatureBase64))
+	sig, err := verifyManifestSignature(rawManifest, rawSig, trustedKeys)
 	if err != nil {
-		return nil, fmt.Errorf("decode signature_base64: %w", err)
-	}
-	if !ed25519.Verify(pubKey, rawManifest, sigBytes) {
-		return nil, errors.New("ed25519 signature verification failed")
+		return nil, err
 	}
 
-	manifest, err := parseAndValidateManifest(rawManifest)
+	manifest, err := parseAndValidateToolManifest(rawManifest)
 	if err != nil {
 		return nil, err
 	}
@@ -323,6 +320,28 @@ func OpenAndVerify(bundleBytes []byte, trustedKeys map[string]ed25519.PublicKey)
 		WasmBytes:    wasmBytes,
 		BundleSHA256: sha256Hex(bundleBytes),
 	}, nil
+}
+
+func verifyManifestSignature(rawManifest, rawSig []byte, trustedKeys map[string]ed25519.PublicKey) (Signature, error) {
+	var sig Signature
+	if err := yaml.Unmarshal(rawSig, &sig); err != nil {
+		return Signature{}, fmt.Errorf("parse %s: %w", fileManifestSig, err)
+	}
+	if sig.Algorithm != SupportedAlgorithm {
+		return Signature{}, fmt.Errorf("unsupported signature algorithm %q", sig.Algorithm)
+	}
+	pubKey, ok := trustedKeys[sig.KeyID]
+	if !ok || len(pubKey) != ed25519.PublicKeySize {
+		return Signature{}, fmt.Errorf("untrusted or unknown key_id %q", sig.KeyID)
+	}
+	sigBytes, err := base64.StdEncoding.DecodeString(strings.TrimSpace(sig.SignatureBase64))
+	if err != nil {
+		return Signature{}, fmt.Errorf("decode signature_base64: %w", err)
+	}
+	if !ed25519.Verify(pubKey, rawManifest, sigBytes) {
+		return Signature{}, errors.New("ed25519 signature verification failed")
+	}
+	return sig, nil
 }
 
 func parseAndValidateSignatureFormat(rawSig []byte) (Signature, error) {
@@ -346,27 +365,31 @@ func parseAndValidateSignatureFormat(rawSig []byte) (Signature, error) {
 	return sig, nil
 }
 
-func parseAndValidateManifest(rawManifest []byte) (Manifest, error) {
+func parseAndValidateToolManifest(rawManifest []byte) (Manifest, error) {
 	var manifest Manifest
 	if err := yaml.Unmarshal(rawManifest, &manifest); err != nil {
 		return Manifest{}, fmt.Errorf("parse %s: %w", fileManifestYAML, err)
 	}
-	if err := validateManifestFields(manifest); err != nil {
+	if err := validateToolManifestFields(manifest); err != nil {
 		return Manifest{}, err
 	}
 	return manifest, nil
 }
 
 func verifyWasmSHA256(wasmBytes []byte, wantHex string) error {
-	actualSHA := sha256Hex(wasmBytes)
+	return verifySHA256Hex(fileModuleWasm, wasmBytes, wantHex)
+}
+
+func verifySHA256Hex(label string, data []byte, wantHex string) error {
+	actualSHA := sha256Hex(data)
 	wantSHA := strings.ToLower(strings.TrimSpace(wantHex))
 	if len(actualSHA) != len(wantSHA) || subtle.ConstantTimeCompare([]byte(actualSHA), []byte(wantSHA)) != 1 {
-		return fmt.Errorf("module.wasm sha256 mismatch: got %s, want %s", actualSHA, wantSHA)
+		return fmt.Errorf("%s sha256 mismatch: got %s, want %s", label, actualSHA, wantSHA)
 	}
 	return nil
 }
 
-func extractStrictTarGz(bundleBytes []byte) (map[string][]byte, error) {
+func extractStrictTarGz(bundleBytes []byte, allowConfigJSON bool) (map[string][]byte, error) {
 	gzr, err := gzip.NewReader(bytes.NewReader(bundleBytes))
 	if err != nil {
 		return nil, fmt.Errorf("open gzip stream: %w", err)
@@ -376,7 +399,7 @@ func extractStrictTarGz(bundleBytes []byte) (map[string][]byte, error) {
 	limited := io.LimitReader(gzr, MaxUncompressedBytes+1)
 	tr := tar.NewReader(limited)
 
-	files := make(map[string][]byte, 3)
+	files := make(map[string][]byte, 4)
 	var totalBytes int64
 
 	for {
@@ -387,7 +410,7 @@ func extractStrictTarGz(bundleBytes []byte) (map[string][]byte, error) {
 		if err != nil {
 			return nil, fmt.Errorf("read tar entry: %w", err)
 		}
-		if valErr := validateTarEntryHeader(hdr, files); valErr != nil {
+		if valErr := validateTarEntryHeader(hdr, files, allowConfigJSON); valErr != nil {
 			return nil, valErr
 		}
 
@@ -404,6 +427,9 @@ func extractStrictTarGz(bundleBytes []byte) (map[string][]byte, error) {
 		if totalBytes > MaxUncompressedBytes {
 			return nil, fmt.Errorf("bundle exceeds uncompressed limit of %d bytes", MaxUncompressedBytes)
 		}
+		if hdr.Name == fileConfigJSON && int64(len(data)) > MaxConfigJSONBytes {
+			return nil, fmt.Errorf("%s size %d exceeds max %d bytes", fileConfigJSON, len(data), MaxConfigJSONBytes)
+		}
 		files[hdr.Name] = data
 	}
 
@@ -415,7 +441,7 @@ func extractStrictTarGz(bundleBytes []byte) (map[string][]byte, error) {
 	return files, nil
 }
 
-func validateTarEntryHeader(hdr *tar.Header, seen map[string][]byte) error {
+func validateTarEntryHeader(hdr *tar.Header, seen map[string][]byte, allowConfigJSON bool) error {
 	if hdr.Typeflag != tar.TypeReg {
 		return fmt.Errorf("disallowed non-regular tar entry %q (type %q)", hdr.Name, hdr.Typeflag)
 	}
@@ -425,6 +451,10 @@ func validateTarEntryHeader(hdr *tar.Header, seen map[string][]byte) error {
 	}
 	switch name {
 	case fileManifestYAML, fileManifestSig, fileModuleWasm:
+	case fileConfigJSON:
+		if !allowConfigJSON {
+			return fmt.Errorf("unexpected file %q in bundle", name)
+		}
 	default:
 		return fmt.Errorf("unexpected file %q in bundle", name)
 	}
@@ -437,18 +467,37 @@ func validateTarEntryHeader(hdr *tar.Header, seen map[string][]byte) error {
 	return nil
 }
 
-func validateManifestFields(m Manifest) error {
+func validateCommonManifestFields(m Manifest) error {
 	if m.SchemaVersion != SchemaVersion {
 		return fmt.Errorf("unsupported manifest schema_version %q", m.SchemaVersion)
 	}
-	if m.ABIVersion != abi.Version {
-		return fmt.Errorf("unsupported manifest abi_version %d", m.ABIVersion)
+	if m.Kind != KindTool && m.Kind != KindMiddleware {
+		return fmt.Errorf("manifest kind is required: expected %q or %q (got %q)", KindTool, KindMiddleware, m.Kind)
 	}
 	if strings.TrimSpace(m.Name) == "" {
 		return errors.New("manifest name is required")
 	}
 	if strings.TrimSpace(m.Version) == "" {
 		return errors.New("manifest version is required")
+	}
+	return nil
+}
+
+func validateToolManifestFields(m Manifest) error {
+	if err := validateCommonManifestFields(m); err != nil {
+		return err
+	}
+	if m.Kind != KindTool {
+		return fmt.Errorf("expected tool manifest kind %q, got %q", KindTool, m.Kind)
+	}
+	if m.ABIVersion != abi.Version {
+		return fmt.Errorf("unsupported manifest abi_version %d", m.ABIVersion)
+	}
+	if strings.TrimSpace(m.ConfigSHA256) != "" {
+		return errors.New("tool manifest must not declare config_sha256")
+	}
+	if m.Middleware != nil {
+		return errors.New("tool manifest must not declare middleware section")
 	}
 	seenScopes := make(map[string]struct{}, len(m.Capabilities.Tools.Scopes))
 	for _, s := range m.Capabilities.Tools.Scopes {

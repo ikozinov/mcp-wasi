@@ -103,23 +103,31 @@ linters:
               desc: "guests must not import internal host packages"
             - pkg: "github.com/ikozinov/mcp-wasi/internal/wasmlint"
               desc: "guests must not import internal host packages"
+            - pkg: "github.com/ikozinov/mcp-wasi/internal/middleware"
+              desc: "guests must not import internal host packages"
+            - pkg: "github.com/ikozinov/mcp-wasi/internal/oci"
+              desc: "guests must not import internal host packages"
         unsafe-only-sdk-guest:
           list-mode: lax
           files:
             - "!**/sdk/guest/**"
+            - "!**/sdk/middleware/**"
           deny:
             - pkg: "unsafe"
-              desc: "unsafe is only allowed in sdk/guest"
+              desc: "unsafe is only allowed in sdk/guest and sdk/middleware"
         examples-no-abi:
           list-mode: lax
           files:
             - "**/examples/**"
           deny:
             - pkg: "github.com/ikozinov/mcp-wasi/internal/abi"
-              desc: "examples should use sdk/guest rather than internal/abi directly"
+              desc: "examples should use sdk/guest or sdk/middleware rather than internal/abi directly"
   exclusions:
     rules:
       - path: 'sdk/guest/'
+        linters:
+          - forbidigo
+      - path: 'sdk/middleware/'
         linters:
           - forbidigo
       - path: '_test\.go$'

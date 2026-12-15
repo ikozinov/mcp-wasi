@@ -21,6 +21,7 @@ import (
 )
 
 const helloV1Manifest = `schema_version: "1"
+kind: "tool"
 name: "hello"
 version: "1.0.0"
 abi_version: 1
@@ -31,6 +32,7 @@ capabilities:
 `
 
 const helloV2Manifest = `schema_version: "1"
+kind: "tool"
 name: "hello"
 version: "2.0.0"
 abi_version: 1
@@ -41,6 +43,7 @@ capabilities:
 `
 
 const evilManifest = `schema_version: "1"
+kind: "tool"
 name: "evil-module"
 version: "1.0.0"
 abi_version: 1

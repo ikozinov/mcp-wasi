@@ -19,6 +19,7 @@ import (
 
 	"github.com/ikozinov/mcp-wasi/internal/bundle"
 	"github.com/ikozinov/mcp-wasi/internal/mcphost"
+	"github.com/ikozinov/mcp-wasi/internal/middleware"
 	"github.com/ikozinov/mcp-wasi/internal/oci"
 	"github.com/ikozinov/mcp-wasi/internal/policy"
 	"github.com/ikozinov/mcp-wasi/internal/wasmlint"
@@ -83,11 +84,13 @@ func runKeygen(args []string, stdout io.Writer) error {
 
 func runPack(ctx context.Context, args []string, stdout io.Writer) error {
 	fs := flag.NewFlagSet("pack", flag.ContinueOnError)
+	kind := fs.String("kind", bundle.KindTool, "Bundle kind (tool|middleware)")
 	wasmPath := fs.String("wasm", "", "Path to compiled module.wasm")
 	manifestPath := fs.String("manifest", "", "Path to manifest.yaml")
+	configPath := fs.String("config", "", "Optional path to signed config.json (middleware only)")
 	keyPath := fs.String("key", "", "Path to Ed25519 private key")
 	keyID := fs.String("key-id", "local-dev", "Key identifier")
-	outPath := fs.String("out", "", "Output .mcpw bundle path")
+	outPath := fs.String("out", "", "Output bundle path (.mcpw or .mcpwm)")
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
@@ -100,13 +103,42 @@ func runPack(ctx context.Context, args []string, stdout io.Writer) error {
 		return err
 	}
 
+	var m bundle.Manifest
+	var warnings []string
+	switch *kind {
+	case bundle.KindTool:
+		if strings.TrimSpace(*configPath) != "" {
+			return errors.New("--config is only supported with --kind middleware")
+		}
+		m, warnings, err = packToolBundle(ctx, *wasmPath, *manifestPath, privKey, *keyID, *outPath)
+	case bundle.KindMiddleware:
+		m, warnings, err = packMiddlewareBundle(ctx, *wasmPath, *manifestPath, *configPath, privKey, *keyID, *outPath)
+	default:
+		return fmt.Errorf("unsupported --kind %q (expected %q or %q)", *kind, bundle.KindTool, bundle.KindMiddleware)
+	}
+	if err != nil {
+		return err
+	}
+	for _, w := range warnings {
+		_, _ = fmt.Fprintf(stdout, "warning: %s\n", w)
+	}
+	_, _ = fmt.Fprintf(stdout, "Packed %s (%s v%s, kind=%s, sha256=%s)\n", *outPath, m.Name, m.Version, m.Kind, m.WasmSHA256)
+	return nil
+}
+
+func packToolBundle(
+	ctx context.Context,
+	wasmPath, manifestPath string,
+	privKey ed25519.PrivateKey,
+	keyID, outPath string,
+) (bundle.Manifest, []string, error) {
 	var warnings []string
 	m, err := bundle.Pack(bundle.PackOptions{
-		WasmPath:     *wasmPath,
-		ManifestPath: *manifestPath,
+		WasmPath:     wasmPath,
+		ManifestPath: manifestPath,
 		PrivateKey:   privKey,
-		KeyID:        *keyID,
-		OutPath:      *outPath,
+		KeyID:        keyID,
+		OutPath:      outPath,
 		ValidateWasm: func(wasmBytes []byte) error {
 			res, checkErr := wasmlint.Check(ctx, wasmBytes)
 			if checkErr != nil {
@@ -116,14 +148,43 @@ func runPack(ctx context.Context, args []string, stdout io.Writer) error {
 			return nil
 		},
 	})
+	return m, warnings, err
+}
+
+func packMiddlewareBundle(
+	ctx context.Context,
+	wasmPath, manifestPath, configPath string,
+	privKey ed25519.PrivateKey,
+	keyID, outPath string,
+) (bundle.Manifest, []string, error) {
+	var warnings []string
+	var lintRes *wasmlint.MiddlewareLintResult
+	m, err := bundle.PackMiddleware(bundle.PackMiddlewareOptions{
+		WasmPath:     wasmPath,
+		ManifestPath: manifestPath,
+		ConfigPath:   configPath,
+		PrivateKey:   privKey,
+		KeyID:        keyID,
+		OutPath:      outPath,
+		ValidateWasm: func(wasmBytes []byte) error {
+			res, checkErr := wasmlint.CheckMiddleware(ctx, wasmBytes)
+			if checkErr != nil {
+				return checkErr
+			}
+			lintRes = res
+			warnings = res.Warnings
+			return nil
+		},
+	})
 	if err != nil {
-		return err
+		return bundle.Manifest{}, nil, err
 	}
-	for _, w := range warnings {
-		_, _ = fmt.Fprintf(stdout, "warning: %s\n", w)
+	if m.Middleware != nil {
+		if hookErr := wasmlint.CheckMiddlewareHooks(lintRes, m.Middleware.Hooks); hookErr != nil {
+			return bundle.Manifest{}, nil, hookErr
+		}
 	}
-	_, _ = fmt.Fprintf(stdout, "Packed %s (%s v%s, sha256=%s)\n", *outPath, m.Name, m.Version, m.WasmSHA256)
-	return nil
+	return m, warnings, nil
 }
 
 func runVerify(ctx context.Context, args []string, stdin io.Reader, stdout io.Writer) error {
@@ -133,6 +194,7 @@ func runVerify(ctx context.Context, args []string, stdin io.Reader, stdout io.Wr
 	pubKeyPath := fs.String("key", "", "Path to Ed25519 public key (optional if --policy is given)")
 	keyID := fs.String("key-id", "local-dev", "Key ID for --key")
 	moduleID := fs.String("module", "", "Module ID in policy.yaml")
+	probe := fs.Bool("probe", false, "Probe .mcpwm middleware in wazero (verify mw_describe and mw_init)")
 	ociOptsFlag := registerOCIFlags(fs)
 	if err := fs.Parse(args); err != nil {
 		return err
@@ -154,13 +216,18 @@ func runVerify(ctx context.Context, args []string, stdin io.Reader, stdout io.Wr
 		return err
 	}
 
-	b, res, err := verifyBundleBytes(ctx, bundleBytes, trusted, loadedPolicy, *moduleID)
+	b, wasmSize, err := verifyBundleBytes(ctx, bundleBytes, trusted, loadedPolicy, *moduleID)
 	if err != nil {
 		return err
 	}
+	if *probe && b.Manifest.Kind == bundle.KindMiddleware {
+		if probeErr := probeMiddlewareBundle(ctx, b); probeErr != nil {
+			return fmt.Errorf("middleware probe failed: %w", probeErr)
+		}
+	}
 
-	_, _ = fmt.Fprintf(stdout, "Verified %s (%s v%s, key=%s, wasm_sha256=%s, size=%d)\n",
-		*bundlePath, b.Manifest.Name, b.Manifest.Version, b.Signature.KeyID, b.Manifest.WasmSHA256, res.WasmSize)
+	_, _ = fmt.Fprintf(stdout, "Verified %s (%s v%s, kind=%s, key=%s, wasm_sha256=%s, size=%d)\n",
+		*bundlePath, b.Manifest.Name, b.Manifest.Version, b.Manifest.Kind, b.Signature.KeyID, b.Manifest.WasmSHA256, wasmSize)
 	return nil
 }
 
@@ -215,21 +282,60 @@ func verifyBundleBytes(
 	trusted map[string]ed25519.PublicKey,
 	loadedPolicy *policy.Policy,
 	moduleID string,
-) (*bundle.Bundle, *wasmlint.Result, error) {
-	b, err := bundle.OpenAndVerify(bundleBytes, trusted)
+) (*bundle.Bundle, int, error) {
+	b, err := bundle.OpenAndVerifyAny(bundleBytes, trusted)
 	if err != nil {
-		return nil, nil, err
+		return nil, 0, err
 	}
-	res, err := wasmlint.Check(ctx, b.WasmBytes)
-	if err != nil {
-		return nil, nil, fmt.Errorf("wasmlint failed: %w", err)
-	}
-	if loadedPolicy != nil {
-		if capErr := checkVerifyCapabilities(loadedPolicy, moduleID, b.Manifest); capErr != nil {
-			return nil, nil, capErr
+	switch b.Manifest.Kind {
+	case bundle.KindTool:
+		res, lintErr := wasmlint.Check(ctx, b.WasmBytes)
+		if lintErr != nil {
+			return nil, 0, fmt.Errorf("wasmlint failed: %w", lintErr)
 		}
+		if loadedPolicy != nil {
+			if capErr := checkVerifyCapabilities(loadedPolicy, moduleID, b.Manifest); capErr != nil {
+				return nil, 0, capErr
+			}
+		}
+		return b, res.WasmSize, nil
+	case bundle.KindMiddleware:
+		res, lintErr := wasmlint.CheckMiddleware(ctx, b.WasmBytes)
+		if lintErr != nil {
+			return nil, 0, fmt.Errorf("wasmlint failed: %w", lintErr)
+		}
+		if b.Manifest.Middleware != nil {
+			if hookErr := wasmlint.CheckMiddlewareHooks(res, b.Manifest.Middleware.Hooks); hookErr != nil {
+				return nil, 0, fmt.Errorf("wasmlint failed: %w", hookErr)
+			}
+		}
+		return b, res.WasmSize, nil
+	default:
+		return nil, 0, fmt.Errorf("unsupported bundle kind %q", b.Manifest.Kind)
 	}
-	return b, res, nil
+}
+
+func probeMiddlewareBundle(ctx context.Context, b *bundle.Bundle) error {
+	effectiveCfg, err := middleware.MergeConfigs(b.ConfigJSON, nil, nil)
+	if err != nil {
+		return err
+	}
+	limits := policy.DefaultEffectiveMiddlewareLimits()
+	limits.InitMode = policy.MiddlewareInitModeEager
+	limits.MinWarm = 0
+	limits.CallTimeout = 10 * time.Second
+	var hooks []string
+	if b.Manifest.Middleware != nil {
+		hooks = b.Manifest.Middleware.Hooks
+	}
+	pool := middleware.NewInstancePool(b.WasmBytes, middleware.PoolConfig{
+		InstanceID:      "verify-probe",
+		Limits:          limits,
+		EffectiveConfig: effectiveCfg,
+		DeclaredHooks:   hooks,
+	})
+	defer func() { _ = pool.DrainAndClose(context.WithoutCancel(ctx), 2*time.Second) }()
+	return pool.Warmup(ctx)
 }
 
 func checkVerifyCapabilities(pol *policy.Policy, moduleID string, manifest bundle.Manifest) error {
@@ -265,6 +371,7 @@ func runSingle(ctx context.Context, args []string, stdin io.Reader, stdout, stde
 	policyPath := fs.String("policy", "", "Path to policy.yaml")
 	moduleID := fs.String("module", "", "Module ID from policy.yaml")
 	readOnly := fs.Bool("read-only", false, "Force read-only tool access across all modules")
+	eagerInit := fs.Bool("eager-init", false, "Force eager mw_describe/mw_init verification of all middlewares on startup")
 	logLevel := fs.String("log-level", "info", "Log level (info|debug)")
 	if err := fs.Parse(args); err != nil {
 		return err
@@ -284,6 +391,10 @@ func runSingle(ctx context.Context, args []string, stdin io.Reader, stdout, stde
 	if *readOnly {
 		pol.ApplyReadOnlyOverride()
 		logger.InfoContext(ctx, "read-only override enabled for all modules")
+	}
+	if *eagerInit {
+		pol.ApplyEagerInitOverride()
+		logger.InfoContext(ctx, "eager middleware initialization enabled")
 	}
 
 	sigCtx, stop := signal.NotifyContext(ctx, syscall.SIGINT, syscall.SIGTERM)
@@ -319,6 +430,7 @@ func runServe(ctx context.Context, args []string, stdin io.Reader, stdout, stder
 	addr := fs.String("addr", "127.0.0.1:8080", "HTTP listen address")
 	endpoint := fs.String("endpoint", "/mcp", "Streamable HTTP endpoint path")
 	readOnly := fs.Bool("read-only", false, "Force read-only tool access across all modules")
+	eagerInit := fs.Bool("eager-init", false, "Force eager mw_describe/mw_init verification of all middlewares on startup")
 	logLevel := fs.String("log-level", "info", "Log level (info|debug)")
 	if err := fs.Parse(args); err != nil {
 		return err
@@ -338,6 +450,10 @@ func runServe(ctx context.Context, args []string, stdin io.Reader, stdout, stder
 	if *readOnly {
 		pol.ApplyReadOnlyOverride()
 		logger.InfoContext(ctx, "read-only override enabled for all modules")
+	}
+	if *eagerInit {
+		pol.ApplyEagerInitOverride()
+		logger.InfoContext(ctx, "eager middleware initialization enabled")
 	}
 
 	sigCtx, stop := signal.NotifyContext(ctx, syscall.SIGINT, syscall.SIGTERM)

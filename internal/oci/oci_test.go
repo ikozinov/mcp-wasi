@@ -389,6 +389,7 @@ func TestOCISecurityAndNegativeCases(t *testing.T) {
 	t.Run("oversized layer rejected before download", func(t *testing.T) {
 		cfg := oci.ArtifactConfig{
 			SchemaVersion: "1",
+			Kind:          bundle.KindTool,
 			Name:          "hello",
 			Version:       "1.0.0",
 			ABIVersion:    1,
@@ -452,6 +453,7 @@ func TestOCISecurityAndNegativeCases(t *testing.T) {
 		})
 		cfg := oci.ArtifactConfig{
 			SchemaVersion: "1",
+			Kind:          bundle.KindTool,
 			Name:          "hello",
 			Version:       "9.9.9", // does not match inner 1.0.0
 			ABIVersion:    1,
@@ -486,7 +488,7 @@ func TestOCISecurityAndNegativeCases(t *testing.T) {
 		mismatchReg.PutRawManifest("corp/mismatch", "1.0.0", oci.MediaTypeManifest, rawMan)
 
 		ref := fmt.Sprintf("oci://%s/corp/mismatch:1.0.0", mismatchReg.Host())
-		if _, pullErr := client.Pull(ctx, ref); pullErr == nil || !strings.Contains(pullErr.Error(), "oci config metadata mismatch with inner .mcpw manifest") {
+		if _, pullErr := client.Pull(ctx, ref); pullErr == nil || !strings.Contains(pullErr.Error(), "oci config metadata mismatch with inner manifest") {
 			t.Fatalf("expected config consistency mismatch error, got: %v", pullErr)
 		}
 	})
@@ -498,6 +500,7 @@ func TestOCISecurityAndNegativeCases(t *testing.T) {
 		})
 		cfg := oci.ArtifactConfig{
 			SchemaVersion: expectedBundle.Manifest.SchemaVersion,
+			Kind:          bundle.KindTool,
 			Name:          expectedBundle.Manifest.Name,
 			Version:       expectedBundle.Manifest.Version,
 			ABIVersion:    expectedBundle.Manifest.ABIVersion,
@@ -539,6 +542,235 @@ func TestOCISecurityAndNegativeCases(t *testing.T) {
 		ref := fmt.Sprintf("oci://%s/corp/tamper-scopes:1.0.0", tamperReg.Host())
 		if _, pullErr := client.Pull(ctx, ref); pullErr == nil || !strings.Contains(pullErr.Error(), "tools.scopes") {
 			t.Fatalf("expected tools.scopes mismatch error on Pull, got: %v", pullErr)
+		}
+	})
+}
+
+func buildValidMiddlewareWasmForOCI() []byte {
+	var buf bytes.Buffer
+	buf.Write([]byte{0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00})
+	writeULEB := func(b *bytes.Buffer, v uint32) {
+		for {
+			c := byte(v & 0x7f)
+			v >>= 7
+			if v != 0 {
+				c |= 0x80
+			}
+			b.WriteByte(c)
+			if v == 0 {
+				break
+			}
+		}
+	}
+	writeSec := func(id byte, payload []byte) {
+		buf.WriteByte(id)
+		writeULEB(&buf, uint32(len(payload)))
+		buf.Write(payload)
+	}
+	writeStr := func(b *bytes.Buffer, s string) {
+		writeULEB(b, uint32(len(s)))
+		b.WriteString(s)
+	}
+
+	var typeSec bytes.Buffer
+	writeULEB(&typeSec, 6)
+	typeSec.Write([]byte{0x60, 0x00, 0x00})                   // 0: ()->()
+	typeSec.Write([]byte{0x60, 0x01, 0x7f, 0x01, 0x7f})       // 1: (i32)->(i32)
+	typeSec.Write([]byte{0x60, 0x02, 0x7f, 0x7f, 0x00})       // 2: (i32,i32)->()
+	typeSec.Write([]byte{0x60, 0x00, 0x01, 0x7f})             // 3: ()->(i32)
+	typeSec.Write([]byte{0x60, 0x00, 0x01, 0x7e})             // 4: ()->(i64)
+	typeSec.Write([]byte{0x60, 0x02, 0x7f, 0x7f, 0x01, 0x7e}) // 5: (i32,i32)->(i64)
+	writeSec(1, typeSec.Bytes())
+
+	funcTypes := []uint32{0, 1, 2, 3, 4, 5, 5}
+	var fnSec bytes.Buffer
+	writeULEB(&fnSec, uint32(len(funcTypes)))
+	for _, ft := range funcTypes {
+		writeULEB(&fnSec, ft)
+	}
+	writeSec(3, fnSec.Bytes())
+	writeSec(5, []byte{0x01, 0x00, 0x01})
+
+	exps := []struct {
+		name string
+		kind byte
+		idx  uint32
+	}{
+		{"memory", 0x02, 0},
+		{"_initialize", 0x00, 0},
+		{"mcp_alloc", 0x00, 1},
+		{"mcp_dealloc", 0x00, 2},
+		{"mw_abi_version", 0x00, 3},
+		{"mw_describe", 0x00, 4},
+		{"mw_init", 0x00, 5},
+		{"mw_pre_call", 0x00, 6},
+	}
+	var expSec bytes.Buffer
+	writeULEB(&expSec, uint32(len(exps)))
+	for _, e := range exps {
+		writeStr(&expSec, e.name)
+		expSec.WriteByte(e.kind)
+		writeULEB(&expSec, e.idx)
+	}
+	writeSec(7, expSec.Bytes())
+
+	var codeSec bytes.Buffer
+	writeULEB(&codeSec, uint32(len(funcTypes)))
+	for _, ft := range funcTypes {
+		var body bytes.Buffer
+		body.WriteByte(0x00)
+		switch ft {
+		case 1, 3:
+			body.Write([]byte{0x41, 0x00})
+		case 4, 5:
+			body.Write([]byte{0x42, 0x00})
+		}
+		body.WriteByte(0x0b)
+		writeULEB(&codeSec, uint32(body.Len()))
+		codeSec.Write(body.Bytes())
+	}
+	writeSec(10, codeSec.Bytes())
+	return buf.Bytes()
+}
+
+func TestOCIMiddlewareBundleLifecycle(t *testing.T) {
+	ctx := t.Context()
+	dir := t.TempDir()
+	keys := testutil.GenerateTestKeys(t, dir, "mw-dev")
+
+	wasmPath := filepath.Join(dir, "mw.wasm")
+	if err := os.WriteFile(wasmPath, buildValidMiddlewareWasmForOCI(), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	manPath := filepath.Join(dir, "manifest.yaml")
+	if err := os.WriteFile(manPath, []byte(`schema_version: "1"
+kind: "middleware"
+name: "mw-dry-run"
+version: "1.0.0"
+abi_version: 1
+middleware:
+  hooks: ["pre_call"]
+  default_failure_policy: "fail_closed"
+`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	cfgPath := filepath.Join(dir, "config.json")
+	if err := os.WriteFile(cfgPath, []byte(`{"enabled":true}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	mwPath := filepath.Join(dir, "mw-dry-run.mcpwm")
+	packedMan, err := bundle.PackMiddleware(bundle.PackMiddlewareOptions{
+		WasmPath:     wasmPath,
+		ManifestPath: manPath,
+		ConfigPath:   cfgPath,
+		PrivateKey:   keys.Priv,
+		KeyID:        keys.KeyID,
+		OutPath:      mwPath,
+	})
+	if err != nil {
+		t.Fatalf("PackMiddleware: %v", err)
+	}
+	rawMW, err := os.ReadFile(mwPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	reg := testutil.NewFakeOCIRegistry(t, testutil.FakeOCIRegistryOptions{
+		NexusStrict: true,
+		AuthMode:    "none",
+	})
+	client, err := oci.NewClient(oci.ClientOptions{PlainHTTP: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	ref := fmt.Sprintf("oci://%s/ikozinov/mcp-wasi/mw-dry-run:1.0.0", reg.Host())
+	pushRes, err := client.Push(ctx, oci.PushOptions{Ref: ref, BundleBytes: rawMW})
+	if err != nil {
+		t.Fatalf("Push .mcpwm: %v", err)
+	}
+	if pushRes.Name != "mw-dry-run" || pushRes.Version != "1.0.0" {
+		t.Fatalf("unexpected pushRes: %+v", pushRes)
+	}
+
+	inspRes, err := client.Inspect(ctx, ref)
+	if err != nil {
+		t.Fatalf("Inspect .mcpwm: %v", err)
+	}
+	if inspRes.Config.Kind != bundle.KindMiddleware || inspRes.Config.ConfigSHA256 != packedMan.ConfigSHA256 {
+		t.Fatalf("unexpected inspect config: %+v", inspRes.Config)
+	}
+	if inspRes.Config.Middleware == nil || !slices.Equal(inspRes.Config.Middleware.Hooks, []string{"pre_call"}) {
+		t.Fatalf("unexpected middleware meta in inspect: %+v", inspRes.Config.Middleware)
+	}
+
+	pullRes, err := client.Pull(ctx, ref)
+	if err != nil {
+		t.Fatalf("Pull .mcpwm: %v", err)
+	}
+	if pullRes.Bundle.Manifest.Kind != bundle.KindMiddleware || string(pullRes.Bundle.ConfigJSON) != `{"enabled":true}` {
+		t.Fatalf("unexpected pulled .mcpwm bundle: kind=%q cfg=%s", pullRes.Bundle.Manifest.Kind, pullRes.Bundle.ConfigJSON)
+	}
+
+	t.Run("rejects tampered config_sha256 in OCI config", func(t *testing.T) {
+		badCfg := inspRes.Config
+		badCfg.ConfigSHA256 = strings.Repeat("0", 64)
+		badCfgBytes, _ := json.Marshal(badCfg)
+		badCfgDigest := sha256DigestStr(badCfgBytes)
+		reg.PutRawBlob(badCfgDigest, badCfgBytes)
+
+		layerDigest := sha256DigestStr(rawMW)
+		man := ocispec.Manifest{
+			SchemaVersion: 2,
+			MediaType:     oci.MediaTypeManifest,
+			Config: ocispec.Descriptor{
+				MediaType: oci.MediaTypeMiddlewareConfig,
+				Digest:    digest.Digest(badCfgDigest),
+				Size:      int64(len(badCfgBytes)),
+			},
+			Layers: []ocispec.Descriptor{
+				{
+					MediaType: oci.MediaTypeMiddlewareLayer,
+					Digest:    digest.Digest(layerDigest),
+					Size:      int64(len(rawMW)),
+				},
+			},
+		}
+		rawMan, _ := json.Marshal(man)
+		reg.PutRawManifest("corp/bad-mw-cfg", "1.0.0", oci.MediaTypeManifest, rawMan)
+
+		badRef := fmt.Sprintf("oci://%s/corp/bad-mw-cfg:1.0.0", reg.Host())
+		if _, pErr := client.Pull(ctx, badRef); pErr == nil || !strings.Contains(pErr.Error(), "config_sha256") {
+			t.Fatalf("expected config_sha256 mismatch error, got: %v", pErr)
+		}
+	})
+
+	t.Run("rejects mixed vnd.mcpwm config and vnd.mcpw layer media types", func(t *testing.T) {
+		cfgBytes, _ := json.Marshal(inspRes.Config)
+		cfgDigest := sha256DigestStr(cfgBytes)
+		layerDigest := sha256DigestStr(rawMW)
+		man := ocispec.Manifest{
+			SchemaVersion: 2,
+			MediaType:     oci.MediaTypeManifest,
+			Config: ocispec.Descriptor{
+				MediaType: oci.MediaTypeMiddlewareConfig,
+				Digest:    digest.Digest(cfgDigest),
+				Size:      int64(len(cfgBytes)),
+			},
+			Layers: []ocispec.Descriptor{
+				{
+					MediaType: oci.MediaTypeBundleLayer, // wrong!
+					Digest:    digest.Digest(layerDigest),
+					Size:      int64(len(rawMW)),
+				},
+			},
+		}
+		rawMan, _ := json.Marshal(man)
+		reg.PutRawManifest("corp/mixed-mt", "1.0.0", oci.MediaTypeManifest, rawMan)
+
+		mixedRef := fmt.Sprintf("oci://%s/corp/mixed-mt:1.0.0", reg.Host())
+		if _, iErr := client.Inspect(ctx, mixedRef); iErr == nil || !strings.Contains(iErr.Error(), "unsupported oci layer mediaType") {
+			t.Fatalf("expected mixed media type rejection, got: %v", iErr)
 		}
 	})
 }

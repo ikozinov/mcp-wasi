@@ -26,6 +26,7 @@ tags: [index, okf, mcp-wasi]
 - [ADR-004: Стратегия тестирования с фейками, статический анализ Go/WASI и архитектурные линтеры](./_topics/adr-004-quality-testing-linting.md)
 - [ADR-005: Хранение и дистрибуция бандлов `.mcpw` в стандартных OCI-реестрах](./_topics/adr-005-oci-bundle-distribution.md)
 - [ADR-006: Модель доступа к тулам (`Tool Scopes`, режимы `ro`/`rw`/`full`, адаптивные Guards и MCP `ToolAnnotations`)](./_topics/adr-006-tool-scopes-and-access-control.md)
+- [ADR-007: Подсистема мидлварей (`.mcpwm` + Go Built-ins, Onion Pipeline, `Warm Instance Pool`, Zero I/O и `Namespaced State Store`)](./_topics/adr-007-middleware-subsystem.md)
 - [Анализ эталонных серверов `mcp-servers-go` и план портирования `confl-mcp` / `jira-mcp`](./_topics/reference-mcp-servers-analysis.md)
 
 ## Спецификации и задачи (`_requirements/`)
@@ -55,3 +56,8 @@ tags: [index, okf, mcp-wasi]
   - [TASK-017](./_requirements/docs/TASK-017.md) `[P1]` — Фундамент `Tool Scopes` (`internal/abi`, `sdk/guest`, `internal/bundle`, `internal/oci`, `internal/policy`)
   - [TASK-018](./_requirements/docs/TASK-018.md) `[P1]` — Исполнение в `internal/runtime` (taint recovery), `internal/updater` (fail-closed enforcement), `internal/mcphost` (`ToolAnnotations`) и CLI (`--read-only`, `inspect`)
   - [TASK-019](./_requirements/docs/TASK-019.md) `[P1]` — Миграция 5 эталонных серверов (`snowflake-mcp` без `SNOWFLAKE_READ_ONLY`), фикстур, конфигов, E2E-тестов и `README.md`
+- **[REQ-007](./_requirements/docs/REQ-007.md)** `[P1]` — Подсистема мидлварей (`Core`: `.mcpwm` + Go Built-ins, Middleware ABI v1, `Warm Instance Pool`, Onion Pipeline и `Namespaced State Store`)
+  - [TASK-020](./_requirements/docs/TASK-020.md) `[P1]` — Middleware ABI v1, `sdk/middleware`, `.mcpwm` формат, `wasmlint`, OCI `vnd.mcpwm.*` и CLI
+  - [TASK-021](./_requirements/docs/TASK-021.md) `[P1]` — Схема `policy.yaml` (`context`, `middlewares`, `pipeline`, Matchers), `Warm Instance Pool` и `MiddlewareSlot`
+  - [TASK-022](./_requirements/docs/TASK-022.md) `[P1]` — `Onion Pipeline`, `Namespaced State Store`, монотонные `taints`, Pluggable Hooks, `builtin: kill_switch` и интеграция в `mcphost`
+  - [TASK-023](./_requirements/docs/TASK-023.md) `[P1]` — Эталонная мидлварь `examples/mw-dry-run` (`.mcpwm`), фикстура `evil-mw`, конфиги, E2E-тесты и Quality Gate

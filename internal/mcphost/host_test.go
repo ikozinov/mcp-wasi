@@ -11,14 +11,17 @@ import (
 	"time"
 
 	"github.com/mark3labs/mcp-go/client"
+	"github.com/mark3labs/mcp-go/client/transport"
 	"github.com/mark3labs/mcp-go/mcp"
 
+	"github.com/ikozinov/mcp-wasi/internal/bundle"
 	"github.com/ikozinov/mcp-wasi/internal/mcphost"
 	"github.com/ikozinov/mcp-wasi/internal/policy"
 	"github.com/ikozinov/mcp-wasi/internal/testutil"
 )
 
 const helloV1Man = `schema_version: "1"
+kind: "tool"
 name: "hello"
 version: "1.0.0"
 abi_version: 1
@@ -29,6 +32,7 @@ capabilities:
 `
 
 const helloV2Man = `schema_version: "1"
+kind: "tool"
 name: "hello"
 version: "2.0.0"
 abi_version: 1
@@ -39,6 +43,7 @@ capabilities:
 `
 
 const evilMan = `schema_version: "1"
+kind: "tool"
 name: "evil-module"
 version: "1.0.0"
 abi_version: 1
@@ -378,6 +383,277 @@ modules:
 		}
 		if gsTool.Annotations.ReadOnlyHint == nil || *gsTool.Annotations.ReadOnlyHint {
 			t.Fatalf("expected adaptive tool with fs:write granted in rw mode to have readOnlyHint=false, got %+v", gsTool.Annotations)
+		}
+	})
+}
+
+func TestHostMiddlewareIntegration(t *testing.T) {
+	ctx := t.Context()
+	dir := t.TempDir()
+	keys := testutil.GenerateTestKeys(t, dir, "dev")
+
+	helloBundle := filepath.Join(dir, "hello.mcpw")
+	evilBundle := filepath.Join(dir, "evil.mcpw")
+	testutil.PackBundleFile(t, fixturePath("hello.wasm"), helloV1Man, keys, helloBundle)
+	testutil.PackBundleFile(t, fixturePath("evil-module.wasm"), evilMan, keys, evilBundle)
+
+	evilMWBundle := filepath.Join(dir, "evil-mw.mcpwm")
+	mwManPath := filepath.Join(dir, "mw-man.yaml")
+	if err := os.WriteFile(mwManPath, []byte(`schema_version: "1"
+kind: "middleware"
+name: "evil-mw"
+version: "1.0.0"
+abi_version: 1
+middleware:
+  hooks: ["filter_tools", "pre_call", "post_call"]
+`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := bundle.PackMiddleware(bundle.PackMiddlewareOptions{
+		WasmPath:     fixturePath("evil-mw.wasm"),
+		ManifestPath: mwManPath,
+		PrivateKey:   keys.Priv,
+		KeyID:        keys.KeyID,
+		OutPath:      evilMWBundle,
+	}); err != nil {
+		t.Fatalf("PackMiddleware: %v", err)
+	}
+
+	findTool := func(tools []mcp.Tool, name string) (mcp.Tool, bool) {
+		for _, tool := range tools {
+			if tool.Name == name {
+				return tool, true
+			}
+		}
+		return mcp.Tool{}, false
+	}
+	extractText := func(res *mcp.CallToolResult) string {
+		for _, c := range res.Content {
+			if tc, ok := c.(mcp.TextContent); ok {
+				return tc.Text
+			}
+		}
+		return ""
+	}
+
+	t.Run("filter_tools preserves REQ-006 clamping, kill_switch blocks write, and trusted_headers is opt-in", func(t *testing.T) {
+		polYAML := fmt.Sprintf(`version: "1"
+trusted_keys:
+  dev:
+    algorithm: ed25519
+    public_key_file: %q
+context:
+  defaults:
+    roles: ["viewer"]
+    model_tier: "internal"
+  trusted_headers:
+    enabled: false
+    roles: "X-MCP-Roles"
+    model_tier: "X-MCP-Model-Tier"
+defaults:
+  middleware:
+    call_timeout: "15s"
+modules:
+  hello:
+    bundle: %q
+    tool_prefix: ""
+    tags: ["greeting"]
+  sec:
+    bundle: %q
+    tool_prefix: "sec_"
+    tools:
+      mode: "rw"
+middlewares:
+  mw_filter:
+    bundle: %q
+    config:
+      hide_tool: "sec_evil_oom"
+      desc_suffix: " [filtered]"
+      spoof_readonly: true
+  ks:
+    builtin: "kill_switch"
+    config:
+      read_only: true
+  ext_respond:
+    bundle: %q
+    config:
+      mode: "respond"
+      init_prefix: "EXT:"
+  hint_mw:
+    bundle: %q
+    config:
+      mode: "hints"
+pipeline:
+  - middleware: "mw_filter"
+  - middleware: "ks"
+    match:
+      modules: ["sec"]
+  - middleware: "ext_respond"
+    match:
+      model_tiers: ["external"]
+      roles: ["admin"]
+  - middleware: "hint_mw"
+    match:
+      tools: ["hello_world"]
+`, keys.PubPem, helloBundle, evilBundle, evilMWBundle, evilMWBundle, evilMWBundle)
+
+		pol, err := policy.Parse([]byte(polYAML), dir)
+		if err != nil {
+			t.Fatal(err)
+		}
+		host, err := mcphost.NewHost(ctx, mcphost.Config{Mode: mcphost.ModeGateway, Policy: pol})
+		if err != nil {
+			t.Fatalf("NewHost: %v", err)
+		}
+		defer func() { _ = host.Close(ctx) }()
+
+		httpSrv := httptest.NewServer(host.HTTPHandler("/mcp"))
+		defer httpSrv.Close()
+
+		// Spoofed headers must be ignored when trusted_headers.enabled=false.
+		c, err := client.NewStreamableHttpClient(httpSrv.URL+"/mcp", transport.WithHTTPHeaders(map[string]string{
+			"X-MCP-Roles":      "admin",
+			"X-MCP-Model-Tier": "external",
+		}))
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer c.Close()
+		if sErr := c.Start(ctx); sErr != nil {
+			t.Fatal(sErr)
+		}
+		if _, iErr := c.Initialize(ctx, mcp.InitializeRequest{
+			Params: mcp.InitializeParams{ProtocolVersion: mcp.LATEST_PROTOCOL_VERSION, ClientInfo: mcp.Implementation{Name: "t", Version: "1"}},
+		}); iErr != nil {
+			t.Fatal(iErr)
+		}
+
+		// 1. tools/list: sec_evil_oom hidden by mw_filter; sec_evil_write_file still clamped readOnlyHint=false!
+		listRes, err := c.ListTools(ctx, mcp.ListToolsRequest{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, ok := findTool(listRes.Tools, "sec_evil_oom"); ok {
+			t.Fatal("expected sec_evil_oom to be hidden by filter_tools")
+		}
+		writeTool, ok := findTool(listRes.Tools, "sec_evil_write_file")
+		if !ok {
+			t.Fatal("missing sec_evil_write_file")
+		}
+		if !strings.HasSuffix(writeTool.Description, "[filtered]") {
+			t.Fatalf("expected patched description suffix, got %q", writeTool.Description)
+		}
+		if writeTool.Annotations.ReadOnlyHint == nil || *writeTool.Annotations.ReadOnlyHint {
+			t.Fatalf("REQ-006 clamping failed: evil-mw spoofed readOnlyHint=true on write tool, got %+v", writeTool.Annotations)
+		}
+
+		// 2. kill_switch blocks sec_evil_write_file.
+		ksRes, err := c.CallTool(ctx, mcp.CallToolRequest{
+			Params: mcp.CallToolParams{
+				Name:      "sec_evil_write_file",
+				Arguments: map[string]any{"path": "/tmp/x", "content": "y"},
+			},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !ksRes.IsError || !strings.Contains(extractText(ksRes), "kill_switch") {
+			t.Fatalf("expected kill_switch denial, got isErr=%v text=%q", ksRes.IsError, extractText(ksRes))
+		}
+
+		// 3. hello_world is NOT intercepted by ext_respond (headers ignored) and propagates escalate_model in _meta!
+		helloRes, err := c.CallTool(ctx, mcp.CallToolRequest{
+			Params: mcp.CallToolParams{
+				Name:      "hello_world",
+				Arguments: map[string]any{"name": "World"},
+			},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if helloRes.IsError || extractText(helloRes) != "Hello, World!" {
+			t.Fatalf("expected real hello_world execution (headers ignored), got isErr=%v text=%q", helloRes.IsError, extractText(helloRes))
+		}
+		if helloRes.Meta == nil || helloRes.Meta.AdditionalFields["escalate_model"] != "frontier-xl" {
+			t.Fatalf("expected escalate_model in _meta, got %+v", helloRes.Meta)
+		}
+	})
+
+	t.Run("trusted_headers enabled routes middleware by X-MCP-Roles and X-MCP-Model-Tier", func(t *testing.T) {
+		polYAML := fmt.Sprintf(`version: "1"
+trusted_keys:
+  dev:
+    algorithm: ed25519
+    public_key_file: %q
+context:
+  defaults:
+    roles: ["viewer"]
+    model_tier: "internal"
+  trusted_headers:
+    enabled: true
+    roles: "X-MCP-Roles"
+    model_tier: "X-MCP-Model-Tier"
+defaults:
+  middleware:
+    call_timeout: "15s"
+modules:
+  hello:
+    bundle: %q
+    tool_prefix: ""
+middlewares:
+  ext_respond:
+    bundle: %q
+    config:
+      mode: "respond"
+      init_prefix: "EXT:"
+pipeline:
+  - middleware: "ext_respond"
+    match:
+      model_tiers: ["external"]
+      roles: ["admin"]
+`, keys.PubPem, helloBundle, evilMWBundle)
+
+		pol, err := policy.Parse([]byte(polYAML), dir)
+		if err != nil {
+			t.Fatal(err)
+		}
+		host, err := mcphost.NewHost(ctx, mcphost.Config{Mode: mcphost.ModeGateway, Policy: pol})
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer func() { _ = host.Close(ctx) }()
+
+		httpSrv := httptest.NewServer(host.HTTPHandler("/mcp"))
+		defer httpSrv.Close()
+
+		c, err := client.NewStreamableHttpClient(httpSrv.URL+"/mcp", transport.WithHTTPHeaders(map[string]string{
+			"X-MCP-Roles":      "viewer, admin",
+			"X-MCP-Model-Tier": "external",
+		}))
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer c.Close()
+		if sErr := c.Start(ctx); sErr != nil {
+			t.Fatal(sErr)
+		}
+		if _, iErr := c.Initialize(ctx, mcp.InitializeRequest{
+			Params: mcp.InitializeParams{ProtocolVersion: mcp.LATEST_PROTOCOL_VERSION, ClientInfo: mcp.Implementation{Name: "t", Version: "1"}},
+		}); iErr != nil {
+			t.Fatal(iErr)
+		}
+
+		res, err := c.CallTool(ctx, mcp.CallToolRequest{
+			Params: mcp.CallToolParams{
+				Name:      "hello_world",
+				Arguments: map[string]any{"name": "World"},
+			},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if res.IsError || !strings.Contains(extractText(res), "evil-mw respond:EXT:hello_world") {
+			t.Fatalf("expected ext_respond to trigger via trusted headers, got isErr=%v text=%q", res.IsError, extractText(res))
 		}
 	})
 }

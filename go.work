@@ -6,5 +6,6 @@ use (
 	./examples/gitlab-mcp
 	./examples/hello
 	./examples/jira-mcp
+	./examples/mw-dry-run
 	./examples/snowflake-mcp
 )

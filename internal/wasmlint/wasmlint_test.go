@@ -286,3 +286,258 @@ func TestCheckRejectsInvalidModules(t *testing.T) {
 		}
 	})
 }
+
+func buildMinimalMiddlewareWasm(opts struct {
+	includeStart  bool
+	includePre    bool
+	includePost   bool
+	includeFilter bool
+	importMod     string
+	importName    string
+	importTypeIdx uint32
+},
+) []byte {
+	var buf bytes.Buffer
+	buf.Write([]byte{0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00})
+
+	writeSec := func(id byte, payload []byte) {
+		buf.WriteByte(id)
+		writeULEB(&buf, uint32(len(payload)))
+		buf.Write(payload)
+	}
+
+	// Types:
+	// 0: ()->()
+	// 1: (i32)->(i32)
+	// 2: (i32,i32)->()
+	// 3: ()->(i32)
+	// 4: ()->(i64)
+	// 5: (i32,i32)->(i64)
+	// 6: (i32,i32,i32)->()  (mcpwasi.log)
+	var typeSec bytes.Buffer
+	writeULEB(&typeSec, 7)
+	typeSec.Write([]byte{0x60, 0x00, 0x00})
+	typeSec.Write([]byte{0x60, 0x01, 0x7f, 0x01, 0x7f})
+	typeSec.Write([]byte{0x60, 0x02, 0x7f, 0x7f, 0x00})
+	typeSec.Write([]byte{0x60, 0x00, 0x01, 0x7f})
+	typeSec.Write([]byte{0x60, 0x00, 0x01, 0x7e})
+	typeSec.Write([]byte{0x60, 0x02, 0x7f, 0x7f, 0x01, 0x7e})
+	typeSec.Write([]byte{0x60, 0x03, 0x7f, 0x7f, 0x7f, 0x00})
+	writeSec(1, typeSec.Bytes())
+
+	numImports := 0
+	if opts.importMod != "" {
+		numImports = 1
+		var impSec bytes.Buffer
+		writeULEB(&impSec, 1)
+		writeStr(&impSec, opts.importMod)
+		writeStr(&impSec, opts.importName)
+		impSec.WriteByte(0x00)
+		writeULEB(&impSec, opts.importTypeIdx)
+		writeSec(2, impSec.Bytes())
+	}
+
+	funcTypes := []uint32{0, 1, 2, 3, 4, 5, 5, 5, 5}
+	var fnSec bytes.Buffer
+	writeULEB(&fnSec, uint32(len(funcTypes)))
+	for _, ft := range funcTypes {
+		writeULEB(&fnSec, ft)
+	}
+	writeSec(3, fnSec.Bytes())
+
+	writeSec(5, []byte{0x01, 0x00, 0x01})
+
+	type expEntry struct {
+		name string
+		kind byte
+		idx  uint32
+	}
+	base := uint32(numImports)
+	exps := []expEntry{
+		{"memory", 0x02, 0},
+	}
+	if opts.includeStart {
+		exps = append(exps, expEntry{"_start", 0x00, base + 0})
+	} else {
+		exps = append(exps, expEntry{"_initialize", 0x00, base + 0})
+	}
+	exps = append(exps,
+		expEntry{"mcp_alloc", 0x00, base + 1},
+		expEntry{"mcp_dealloc", 0x00, base + 2},
+		expEntry{"mw_abi_version", 0x00, base + 3},
+		expEntry{"mw_describe", 0x00, base + 4},
+		expEntry{"mw_init", 0x00, base + 5},
+	)
+	if opts.includeFilter {
+		exps = append(exps, expEntry{"mw_filter_tools", 0x00, base + 6})
+	}
+	if opts.includePre {
+		exps = append(exps, expEntry{"mw_pre_call", 0x00, base + 7})
+	}
+	if opts.includePost {
+		exps = append(exps, expEntry{"mw_post_call", 0x00, base + 8})
+	}
+	var expSec bytes.Buffer
+	writeULEB(&expSec, uint32(len(exps)))
+	for _, e := range exps {
+		writeStr(&expSec, e.name)
+		expSec.WriteByte(e.kind)
+		writeULEB(&expSec, e.idx)
+	}
+	writeSec(7, expSec.Bytes())
+
+	var codeSec bytes.Buffer
+	writeULEB(&codeSec, uint32(len(funcTypes)))
+	for _, ft := range funcTypes {
+		var body bytes.Buffer
+		body.WriteByte(0x00)
+		switch ft {
+		case 1, 3:
+			body.Write([]byte{0x41, 0x00})
+		case 4, 5:
+			body.Write([]byte{0x42, 0x00})
+		}
+		body.WriteByte(0x0b)
+		writeULEB(&codeSec, uint32(body.Len()))
+		codeSec.Write(body.Bytes())
+	}
+	writeSec(10, codeSec.Bytes())
+
+	return buf.Bytes()
+}
+
+func TestCheckMiddleware(t *testing.T) {
+	ctx := t.Context()
+
+	t.Run("accepts valid middleware with mcpwasi.log only", func(t *testing.T) {
+		w := buildMinimalMiddlewareWasm(struct {
+			includeStart  bool
+			includePre    bool
+			includePost   bool
+			includeFilter bool
+			importMod     string
+			importName    string
+			importTypeIdx uint32
+		}{
+			includePre:    true,
+			importMod:     "mcpwasi",
+			importName:    "log",
+			importTypeIdx: 6,
+		})
+		res, err := wasmlint.CheckMiddleware(ctx, w)
+		if err != nil {
+			t.Fatalf("CheckMiddleware failed: %v", err)
+		}
+		if !res.HasPreCall || res.HasPostCall || res.HasFilterTools {
+			t.Fatalf("unexpected hook flags: %+v", res)
+		}
+		if err := wasmlint.CheckMiddlewareHooks(res, []string{"pre_call"}); err != nil {
+			t.Fatalf("CheckMiddlewareHooks failed: %v", err)
+		}
+		if err := wasmlint.CheckMiddlewareHooks(res, []string{"post_call"}); err == nil {
+			t.Fatal("expected CheckMiddlewareHooks to fail for missing post_call")
+		}
+	})
+
+	cases := []struct {
+		name string
+		opts struct {
+			includeStart  bool
+			includePre    bool
+			includePost   bool
+			includeFilter bool
+			importMod     string
+			importName    string
+			importTypeIdx uint32
+		}
+		wantSub string
+	}{
+		{
+			name: "rejects _start",
+			opts: struct {
+				includeStart  bool
+				includePre    bool
+				includePost   bool
+				includeFilter bool
+				importMod     string
+				importName    string
+				importTypeIdx uint32
+			}{includeStart: true, includePre: true},
+			wantSub: "_start",
+		},
+		{
+			name: "rejects zero hooks",
+			opts: struct {
+				includeStart  bool
+				includePre    bool
+				includePost   bool
+				includeFilter bool
+				importMod     string
+				importName    string
+				importTypeIdx uint32
+			}{},
+			wantSub: "at least one hook",
+		},
+		{
+			name: "rejects mcpwasi.http_request (Zero I/O)",
+			opts: struct {
+				includeStart  bool
+				includePre    bool
+				includePost   bool
+				includeFilter bool
+				importMod     string
+				importName    string
+				importTypeIdx uint32
+			}{includePre: true, importMod: "mcpwasi", importName: "http_request", importTypeIdx: 5},
+			wantSub: "Zero I/O",
+		},
+		{
+			name: "rejects mcpwasi.config_get (Zero I/O)",
+			opts: struct {
+				includeStart  bool
+				includePre    bool
+				includePost   bool
+				includeFilter bool
+				importMod     string
+				importName    string
+				importTypeIdx uint32
+			}{includePre: true, importMod: "mcpwasi", importName: "config_get", importTypeIdx: 5},
+			wantSub: "Zero I/O",
+		},
+		{
+			name: "rejects mcpwasi.read_host_buf (Zero I/O)",
+			opts: struct {
+				includeStart  bool
+				includePre    bool
+				includePost   bool
+				includeFilter bool
+				importMod     string
+				importName    string
+				importTypeIdx uint32
+			}{includePre: true, importMod: "mcpwasi", importName: "read_host_buf", importTypeIdx: 6},
+			wantSub: "Zero I/O",
+		},
+		{
+			name: "rejects WASI sockets",
+			opts: struct {
+				includeStart  bool
+				includePre    bool
+				includePost   bool
+				includeFilter bool
+				importMod     string
+				importName    string
+				importTypeIdx uint32
+			}{includePre: true, importMod: "wasi_snapshot_preview1", importName: "sock_accept", importTypeIdx: 0},
+			wantSub: "sock_accept",
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			w := buildMinimalMiddlewareWasm(tc.opts)
+			if _, err := wasmlint.CheckMiddleware(ctx, w); err == nil || !strings.Contains(err.Error(), tc.wantSub) {
+				t.Fatalf("expected error containing %q, got: %v", tc.wantSub, err)
+			}
+		})
+	}
+}

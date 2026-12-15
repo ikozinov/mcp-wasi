@@ -182,12 +182,9 @@ func (c *Client) Push(ctx context.Context, opts PushOptions) (PushResult, error)
 		return PushResult{}, err
 	}
 
-	b, err := bundle.InspectUnverified(opts.BundleBytes)
+	b, configMediaType, layerMediaType, ext, err := inspectAndLintForPush(ctx, opts.BundleBytes)
 	if err != nil {
-		return PushResult{}, fmt.Errorf("inspect bundle before push: %w", err)
-	}
-	if _, lintErr := wasmlint.Check(ctx, b.WasmBytes); lintErr != nil {
-		return PushResult{}, fmt.Errorf("wasmlint failed before push: %w", lintErr)
+		return PushResult{}, err
 	}
 
 	cfgBytes, err := json.Marshal(artifactConfigFromBundle(b))
@@ -199,16 +196,16 @@ func (c *Client) Push(ctx context.Context, opts PushOptions) (PushResult, error)
 	}
 
 	configDesc := ocispec.Descriptor{
-		MediaType: MediaTypeConfig,
+		MediaType: configMediaType,
 		Digest:    digest.FromBytes(cfgBytes),
 		Size:      int64(len(cfgBytes)),
 	}
 	layerDesc := ocispec.Descriptor{
-		MediaType: MediaTypeBundleLayer,
+		MediaType: layerMediaType,
 		Digest:    digest.FromBytes(opts.BundleBytes),
 		Size:      int64(len(opts.BundleBytes)),
 		Annotations: map[string]string{
-			ocispec.AnnotationTitle: fmt.Sprintf("%s-%s.mcpw", b.Manifest.Name, b.Manifest.Version),
+			ocispec.AnnotationTitle: fmt.Sprintf("%s-%s%s", b.Manifest.Name, b.Manifest.Version, ext),
 		},
 	}
 
@@ -249,6 +246,33 @@ func (c *Client) Push(ctx context.Context, opts PushOptions) (PushResult, error)
 	}, nil
 }
 
+func inspectAndLintForPush(ctx context.Context, bundleBytes []byte) (*bundle.Bundle, string, string, string, error) {
+	b, err := bundle.InspectAnyUnverified(bundleBytes)
+	if err != nil {
+		return nil, "", "", "", fmt.Errorf("inspect bundle before push: %w", err)
+	}
+	switch b.Manifest.Kind {
+	case bundle.KindTool:
+		if _, lintErr := wasmlint.Check(ctx, b.WasmBytes); lintErr != nil {
+			return nil, "", "", "", fmt.Errorf("wasmlint failed before push: %w", lintErr)
+		}
+		return b, MediaTypeConfig, MediaTypeBundleLayer, ".mcpw", nil
+	case bundle.KindMiddleware:
+		lintRes, lintErr := wasmlint.CheckMiddleware(ctx, b.WasmBytes)
+		if lintErr != nil {
+			return nil, "", "", "", fmt.Errorf("wasmlint failed before push: %w", lintErr)
+		}
+		if b.Manifest.Middleware != nil {
+			if hookErr := wasmlint.CheckMiddlewareHooks(lintRes, b.Manifest.Middleware.Hooks); hookErr != nil {
+				return nil, "", "", "", fmt.Errorf("wasmlint failed before push: %w", hookErr)
+			}
+		}
+		return b, MediaTypeMiddlewareConfig, MediaTypeMiddlewareLayer, ".mcpwm", nil
+	default:
+		return nil, "", "", "", fmt.Errorf("unsupported bundle kind %q", b.Manifest.Kind)
+	}
+}
+
 func validateUserAnnotations(annots map[string]string) error {
 	for k := range annots {
 		trimmed := strings.TrimSpace(k)
@@ -265,9 +289,13 @@ func validateUserAnnotations(annots map[string]string) error {
 func buildManifestAnnotations(b *bundle.Bundle, opts PushOptions) map[string]string {
 	desc := strings.TrimSpace(opts.Description)
 	if desc == "" {
-		desc = DefaultDescription
+		if b.Manifest.Kind == bundle.KindMiddleware {
+			desc = DefaultMiddlewareDescription
+		} else {
+			desc = DefaultDescription
+		}
 	}
-	annots := make(map[string]string, 9+len(opts.Annotations))
+	annots := make(map[string]string, 10+len(opts.Annotations))
 	for k, v := range opts.Annotations {
 		annots[strings.TrimSpace(k)] = v
 	}
@@ -279,6 +307,7 @@ func buildManifestAnnotations(b *bundle.Bundle, opts PushOptions) map[string]str
 		annots[ocispec.AnnotationSource] = src
 	}
 	annots["io.mcpw.schema.version"] = b.Manifest.SchemaVersion
+	annots["io.mcpw.kind"] = b.Manifest.Kind
 	annots["io.mcpw.abi.version"] = strconv.FormatUint(uint64(b.Manifest.ABIVersion), 10)
 	annots["io.mcpw.key.id"] = b.Signature.KeyID
 	annots["io.mcpw.wasm.sha256"] = b.Manifest.WasmSHA256
@@ -342,9 +371,17 @@ func (c *Client) Pull(ctx context.Context, rawRef string) (PullResult, error) {
 		return PullResult{}, err
 	}
 
-	b, err := bundle.InspectUnverified(layerBytes)
+	var b *bundle.Bundle
+	switch cfg.Kind {
+	case bundle.KindTool:
+		b, err = bundle.InspectUnverified(layerBytes)
+	case bundle.KindMiddleware:
+		b, err = bundle.InspectUnverifiedMiddleware(layerBytes)
+	default:
+		return PullResult{}, fmt.Errorf("unsupported bundle kind %q", cfg.Kind)
+	}
 	if err != nil {
-		return PullResult{}, fmt.Errorf("invalid pulled .mcpw bundle: %w", err)
+		return PullResult{}, fmt.Errorf("invalid pulled bundle: %w", err)
 	}
 	if err = verifyConfigConsistency(cfg, b); err != nil {
 		return PullResult{}, err
@@ -385,7 +422,8 @@ func fetchManifestAndConfig(
 	if uErr := json.Unmarshal(manifestBytes, &manifest); uErr != nil {
 		return ocispec.Descriptor{}, ocispec.Manifest{}, ArtifactConfig{}, fmt.Errorf("parse oci manifest: %w", uErr)
 	}
-	if valErr := validateOCIManifest(manifest); valErr != nil {
+	expectedKind, valErr := validateOCIManifest(manifest)
+	if valErr != nil {
 		return ocispec.Descriptor{}, ocispec.Manifest{}, ArtifactConfig{}, valErr
 	}
 
@@ -397,36 +435,47 @@ func fetchManifestAndConfig(
 	if uErr := json.Unmarshal(cfgBytes, &cfg); uErr != nil {
 		return ocispec.Descriptor{}, ocispec.Manifest{}, ArtifactConfig{}, fmt.Errorf("parse oci config: %w", uErr)
 	}
+	if cfg.Kind != expectedKind {
+		return ocispec.Descriptor{}, ocispec.Manifest{}, ArtifactConfig{}, fmt.Errorf("oci config kind %q does not match manifest mediaType (expected %q)", cfg.Kind, expectedKind)
+	}
 	return manifestDesc, manifest, cfg, nil
 }
 
-func validateOCIManifest(m ocispec.Manifest) error {
+func validateOCIManifest(m ocispec.Manifest) (string, error) {
 	if m.SchemaVersion != 2 {
-		return fmt.Errorf("unsupported oci manifest schemaVersion %d (expected 2)", m.SchemaVersion)
+		return "", fmt.Errorf("unsupported oci manifest schemaVersion %d (expected 2)", m.SchemaVersion)
 	}
-	if m.Config.MediaType != MediaTypeConfig {
-		return fmt.Errorf("unsupported oci config mediaType %q (expected %q)", m.Config.MediaType, MediaTypeConfig)
+	var expectedKind, wantLayerType string
+	switch m.Config.MediaType {
+	case MediaTypeConfig:
+		expectedKind = bundle.KindTool
+		wantLayerType = MediaTypeBundleLayer
+	case MediaTypeMiddlewareConfig:
+		expectedKind = bundle.KindMiddleware
+		wantLayerType = MediaTypeMiddlewareLayer
+	default:
+		return "", fmt.Errorf("unsupported oci config mediaType %q (expected %q or %q)", m.Config.MediaType, MediaTypeConfig, MediaTypeMiddlewareConfig)
 	}
 	if m.Config.Size <= 0 || m.Config.Size > MaxConfigBytes {
-		return fmt.Errorf("oci config size %d out of bounds (1..%d)", m.Config.Size, MaxConfigBytes)
+		return "", fmt.Errorf("oci config size %d out of bounds (1..%d)", m.Config.Size, MaxConfigBytes)
 	}
 	if err := m.Config.Digest.Validate(); err != nil {
-		return fmt.Errorf("invalid oci config digest %q: %w", m.Config.Digest, err)
+		return "", fmt.Errorf("invalid oci config digest %q: %w", m.Config.Digest, err)
 	}
 	if len(m.Layers) != 1 {
-		return fmt.Errorf("unsupported oci manifest layer count %d (expected 1)", len(m.Layers))
+		return "", fmt.Errorf("unsupported oci manifest layer count %d (expected 1)", len(m.Layers))
 	}
 	layer := m.Layers[0]
-	if layer.MediaType != MediaTypeBundleLayer {
-		return fmt.Errorf("unsupported oci layer mediaType %q (expected %q)", layer.MediaType, MediaTypeBundleLayer)
+	if layer.MediaType != wantLayerType {
+		return "", fmt.Errorf("unsupported oci layer mediaType %q (expected %q)", layer.MediaType, wantLayerType)
 	}
 	if layer.Size <= 0 || layer.Size > MaxBundleArchiveBytes {
-		return fmt.Errorf("oci layer size %d out of bounds (1..%d)", layer.Size, MaxBundleArchiveBytes)
+		return "", fmt.Errorf("oci layer size %d out of bounds (1..%d)", layer.Size, MaxBundleArchiveBytes)
 	}
 	if err := layer.Digest.Validate(); err != nil {
-		return fmt.Errorf("invalid oci layer digest %q: %w", layer.Digest, err)
+		return "", fmt.Errorf("invalid oci layer digest %q: %w", layer.Digest, err)
 	}
-	return nil
+	return expectedKind, nil
 }
 
 func fetchBoundedBlob(
@@ -466,32 +515,65 @@ func readLimitedAndClose(rc io.ReadCloser, maxBytes int64) ([]byte, error) {
 
 func verifyConfigConsistency(cfg ArtifactConfig, b *bundle.Bundle) error {
 	if cfg.SchemaVersion != b.Manifest.SchemaVersion {
-		return fmt.Errorf("oci config metadata mismatch with inner .mcpw manifest: schema_version %q != %q", cfg.SchemaVersion, b.Manifest.SchemaVersion)
+		return fmt.Errorf("oci config metadata mismatch with inner manifest: schema_version %q != %q", cfg.SchemaVersion, b.Manifest.SchemaVersion)
+	}
+	if cfg.Kind != b.Manifest.Kind {
+		return fmt.Errorf("oci config metadata mismatch with inner manifest: kind %q != %q", cfg.Kind, b.Manifest.Kind)
 	}
 	if cfg.Name != b.Manifest.Name {
-		return fmt.Errorf("oci config metadata mismatch with inner .mcpw manifest: name %q != %q", cfg.Name, b.Manifest.Name)
+		return fmt.Errorf("oci config metadata mismatch with inner manifest: name %q != %q", cfg.Name, b.Manifest.Name)
 	}
 	if cfg.Version != b.Manifest.Version {
-		return fmt.Errorf("oci config metadata mismatch with inner .mcpw manifest: version %q != %q", cfg.Version, b.Manifest.Version)
+		return fmt.Errorf("oci config metadata mismatch with inner manifest: version %q != %q", cfg.Version, b.Manifest.Version)
 	}
 	if cfg.ABIVersion != b.Manifest.ABIVersion {
-		return fmt.Errorf("oci config metadata mismatch with inner .mcpw manifest: abi_version %d != %d", cfg.ABIVersion, b.Manifest.ABIVersion)
+		return fmt.Errorf("oci config metadata mismatch with inner manifest: abi_version %d != %d", cfg.ABIVersion, b.Manifest.ABIVersion)
 	}
 	if !strings.EqualFold(cfg.WasmSHA256, b.Manifest.WasmSHA256) {
-		return fmt.Errorf("oci config metadata mismatch with inner .mcpw manifest: wasm_sha256 %q != %q", cfg.WasmSHA256, b.Manifest.WasmSHA256)
+		return fmt.Errorf("oci config metadata mismatch with inner manifest: wasm_sha256 %q != %q", cfg.WasmSHA256, b.Manifest.WasmSHA256)
+	}
+	if !strings.EqualFold(cfg.ConfigSHA256, b.Manifest.ConfigSHA256) {
+		return fmt.Errorf("oci config metadata mismatch with inner manifest: config_sha256 %q != %q", cfg.ConfigSHA256, b.Manifest.ConfigSHA256)
 	}
 	if cfg.Signature.KeyID != b.Signature.KeyID {
-		return fmt.Errorf("oci config metadata mismatch with inner .mcpw manifest: key_id %q != %q", cfg.Signature.KeyID, b.Signature.KeyID)
+		return fmt.Errorf("oci config metadata mismatch with inner manifest: key_id %q != %q", cfg.Signature.KeyID, b.Signature.KeyID)
 	}
 	if cfg.Signature.Algorithm != b.Signature.Algorithm {
-		return fmt.Errorf("oci config metadata mismatch with inner .mcpw manifest: algorithm %q != %q", cfg.Signature.Algorithm, b.Signature.Algorithm)
+		return fmt.Errorf("oci config metadata mismatch with inner manifest: algorithm %q != %q", cfg.Signature.Algorithm, b.Signature.Algorithm)
+	}
+	if err := verifyMiddlewareConfigConsistency(cfg, b); err != nil {
+		return err
 	}
 	cfgScopes := slices.Clone(cfg.Capabilities.Tools.Scopes)
 	manScopes := slices.Clone(b.Manifest.Capabilities.Tools.Scopes)
 	slices.Sort(cfgScopes)
 	slices.Sort(manScopes)
 	if !slices.Equal(cfgScopes, manScopes) {
-		return fmt.Errorf("oci config metadata mismatch with inner .mcpw manifest: tools.scopes %v != %v", cfgScopes, manScopes)
+		return fmt.Errorf("oci config metadata mismatch with inner manifest: tools.scopes %v != %v", cfgScopes, manScopes)
+	}
+	return nil
+}
+
+func verifyMiddlewareConfigConsistency(cfg ArtifactConfig, b *bundle.Bundle) error {
+	if b.Manifest.Kind != bundle.KindMiddleware {
+		if cfg.Middleware != nil {
+			return errors.New("oci config metadata mismatch with inner manifest: unexpected middleware metadata on tool bundle")
+		}
+		return nil
+	}
+	if cfg.Middleware == nil || b.Manifest.Middleware == nil {
+		return errors.New("oci config metadata mismatch with inner manifest: missing middleware metadata")
+	}
+	cfgHooks := slices.Clone(cfg.Middleware.Hooks)
+	manHooks := slices.Clone(b.Manifest.Middleware.Hooks)
+	slices.Sort(cfgHooks)
+	slices.Sort(manHooks)
+	if !slices.Equal(cfgHooks, manHooks) {
+		return fmt.Errorf("oci config metadata mismatch with inner manifest: middleware.hooks %v != %v", cfgHooks, manHooks)
+	}
+	if cfg.Middleware.DefaultFailurePolicy != b.Manifest.Middleware.DefaultFailurePolicy {
+		return fmt.Errorf("oci config metadata mismatch with inner manifest: default_failure_policy %q != %q",
+			cfg.Middleware.DefaultFailurePolicy, b.Manifest.Middleware.DefaultFailurePolicy)
 	}
 	return nil
 }

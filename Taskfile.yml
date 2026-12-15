@@ -35,12 +35,13 @@ tasks:
       - go build -o {{.HOST_BIN}} ./cmd/mcp-wasi
 
   build-fixtures:
-    desc: Build Wasm test fixtures (hello.wasm, hello-v2.wasm, evil-module.wasm)
+    desc: Build Wasm test fixtures (hello.wasm, hello-v2.wasm, evil-module.wasm, evil-mw.wasm)
     cmds:
       - mkdir -p {{.FIXTURE_DIR}}
       - GOOS=wasip1 GOARCH=wasm go build -buildmode=c-shared -o {{.FIXTURE_DIR}}/hello.wasm ./examples/hello
       - GOOS=wasip1 GOARCH=wasm go build -buildmode=c-shared -o {{.FIXTURE_DIR}}/hello-v2.wasm ./internal/testutil/testdata/hello-v2
       - GOOS=wasip1 GOARCH=wasm go build -buildmode=c-shared -o {{.FIXTURE_DIR}}/evil-module.wasm ./internal/testutil/testdata/evil-module
+      - GOOS=wasip1 GOARCH=wasm go build -buildmode=c-shared -o {{.FIXTURE_DIR}}/evil-mw.wasm ./internal/testutil/testdata/evil-mw
 
   build-hello:
     desc: Build examples/hello WASI module
@@ -72,8 +73,14 @@ tasks:
       - mkdir -p {{.DIST_DIR}}
       - GOOS=wasip1 GOARCH=wasm go build -buildmode=c-shared -ldflags="-s -w" -o {{.DIST_DIR}}/gitlab-mcp.wasm ./examples/gitlab-mcp
 
+  build-mw-dry-run:
+    desc: Build examples/mw-dry-run WASI middleware module
+    cmds:
+      - mkdir -p {{.DIST_DIR}}
+      - GOOS=wasip1 GOARCH=wasm go build -buildmode=c-shared -o {{.DIST_DIR}}/mw-dry-run.wasm ./examples/mw-dry-run
+
   pack-all:
-    desc: Sign and pack hello.mcpw, confl-mcp.mcpw, jira-mcp.mcpw, snowflake-mcp.mcpw, and gitlab-mcp.mcpw into dist/
+    desc: Sign and pack all .mcpw and .mcpwm bundles into dist/
     deps:
       - keygen
       - build-host
@@ -82,20 +89,22 @@ tasks:
       - build-jira
       - build-snowflake
       - build-gitlab
+      - build-mw-dry-run
     cmds:
-      - '{{.HOST_BIN}} pack --wasm {{.DIST_DIR}}/hello.wasm --manifest ./examples/hello/manifest.yaml --key {{.KEYS_DIR}}/local-dev.key --key-id local-dev --out {{.DIST_DIR}}/hello.mcpw'
-      - '{{.HOST_BIN}} pack --wasm {{.DIST_DIR}}/confl-mcp.wasm --manifest ./examples/confl-mcp/manifest.yaml --key {{.KEYS_DIR}}/local-dev.key --key-id local-dev --out {{.DIST_DIR}}/confl-mcp.mcpw'
-      - '{{.HOST_BIN}} pack --wasm {{.DIST_DIR}}/jira-mcp.wasm --manifest ./examples/jira-mcp/manifest.yaml --key {{.KEYS_DIR}}/local-dev.key --key-id local-dev --out {{.DIST_DIR}}/jira-mcp.mcpw'
-      - '{{.HOST_BIN}} pack --wasm {{.DIST_DIR}}/snowflake-mcp.wasm --manifest ./examples/snowflake-mcp/manifest.yaml --key {{.KEYS_DIR}}/local-dev.key --key-id local-dev --out {{.DIST_DIR}}/snowflake-mcp.mcpw'
-      - '{{.HOST_BIN}} pack --wasm {{.DIST_DIR}}/gitlab-mcp.wasm --manifest ./examples/gitlab-mcp/manifest.yaml --key {{.KEYS_DIR}}/local-dev.key --key-id local-dev --out {{.DIST_DIR}}/gitlab-mcp.mcpw'
+      - '{{.HOST_BIN}} pack --kind tool --wasm {{.DIST_DIR}}/hello.wasm --manifest ./examples/hello/manifest.yaml --key {{.KEYS_DIR}}/local-dev.key --key-id local-dev --out {{.DIST_DIR}}/hello.mcpw'
+      - '{{.HOST_BIN}} pack --kind tool --wasm {{.DIST_DIR}}/confl-mcp.wasm --manifest ./examples/confl-mcp/manifest.yaml --key {{.KEYS_DIR}}/local-dev.key --key-id local-dev --out {{.DIST_DIR}}/confl-mcp.mcpw'
+      - '{{.HOST_BIN}} pack --kind tool --wasm {{.DIST_DIR}}/jira-mcp.wasm --manifest ./examples/jira-mcp/manifest.yaml --key {{.KEYS_DIR}}/local-dev.key --key-id local-dev --out {{.DIST_DIR}}/jira-mcp.mcpw'
+      - '{{.HOST_BIN}} pack --kind tool --wasm {{.DIST_DIR}}/snowflake-mcp.wasm --manifest ./examples/snowflake-mcp/manifest.yaml --key {{.KEYS_DIR}}/local-dev.key --key-id local-dev --out {{.DIST_DIR}}/snowflake-mcp.mcpw'
+      - '{{.HOST_BIN}} pack --kind tool --wasm {{.DIST_DIR}}/gitlab-mcp.wasm --manifest ./examples/gitlab-mcp/manifest.yaml --key {{.KEYS_DIR}}/local-dev.key --key-id local-dev --out {{.DIST_DIR}}/gitlab-mcp.mcpw'
+      - '{{.HOST_BIN}} pack --kind middleware --wasm {{.DIST_DIR}}/mw-dry-run.wasm --manifest ./examples/mw-dry-run/manifest.yaml --config ./examples/mw-dry-run/config.json --key {{.KEYS_DIR}}/local-dev.key --key-id local-dev --out {{.DIST_DIR}}/mw-dry-run.mcpwm'
 
   build:
-    desc: Build host binary, Wasm modules, and signed .mcpw bundles
+    desc: Build host binary, Wasm modules, and signed .mcpw/.mcpwm bundles
     deps:
       - pack-all
 
   verify-all:
-    desc: Offline-verify all signed .mcpw bundles against policy.example.yaml
+    desc: Offline-verify all signed .mcpw and .mcpwm bundles against policy.example.yaml
     deps:
       - pack-all
     cmds:
@@ -104,6 +113,7 @@ tasks:
       - '{{.HOST_BIN}} verify --bundle {{.DIST_DIR}}/jira-mcp.mcpw --policy {{.POLICY_FILE}} --module jira'
       - '{{.HOST_BIN}} verify --bundle {{.DIST_DIR}}/snowflake-mcp.mcpw --policy {{.POLICY_FILE}} --module snowflake'
       - '{{.HOST_BIN}} verify --bundle {{.DIST_DIR}}/gitlab-mcp.mcpw --policy {{.POLICY_FILE}} --module gitlab'
+      - '{{.HOST_BIN}} verify --bundle {{.DIST_DIR}}/mw-dry-run.mcpwm --policy {{.POLICY_FILE}} --probe'
 
   lint-go:
     desc: Run golangci-lint v2 on host packages
@@ -118,9 +128,9 @@ tasks:
   lint-wasm:
     desc: Lint WASI guest Go code and validate compiled .wasm binaries if present
     cmds:
-      - GOOS=wasip1 GOARCH=wasm {{.BIN_DIR}}/golangci-lint run --config .golangci-wasm.yml ./sdk/guest/...
+      - GOOS=wasip1 GOARCH=wasm {{.BIN_DIR}}/golangci-lint run --config .golangci-wasm.yml ./sdk/guest/... ./sdk/middleware/...
       - |
-        for mod in examples/hello examples/confl-mcp examples/jira-mcp examples/snowflake-mcp examples/gitlab-mcp; do
+        for mod in examples/hello examples/confl-mcp examples/jira-mcp examples/snowflake-mcp examples/gitlab-mcp examples/mw-dry-run; do
           (cd "$mod" && GOOS=wasip1 GOARCH=wasm {{.BIN_DIR}}/golangci-lint run --config {{.ROOT_DIR}}/.golangci-wasm.yml ./...) || exit 1
         done
       - |
@@ -140,7 +150,7 @@ tasks:
     cmds:
       - '{{.BIN_DIR}}/govulncheck ./...'
       - |
-        for mod in examples/hello examples/confl-mcp examples/jira-mcp examples/snowflake-mcp examples/gitlab-mcp; do
+        for mod in examples/hello examples/confl-mcp examples/jira-mcp examples/snowflake-mcp examples/gitlab-mcp examples/mw-dry-run; do
           {{.BIN_DIR}}/govulncheck -C "$mod" ./... || exit 1
         done
 
@@ -161,8 +171,9 @@ tasks:
       - build-jira
       - build-snowflake
       - build-gitlab
+      - build-mw-dry-run
     cmds:
-      - go test -race ./... ./examples/hello/... ./examples/confl-mcp/... ./examples/jira-mcp/... ./examples/snowflake-mcp/... ./examples/gitlab-mcp/...
+      - go test -race ./... ./examples/hello/... ./examples/confl-mcp/... ./examples/jira-mcp/... ./examples/snowflake-mcp/... ./examples/gitlab-mcp/... ./examples/mw-dry-run/...
 
   check:
     desc: Full quality gate (lint + test -race)

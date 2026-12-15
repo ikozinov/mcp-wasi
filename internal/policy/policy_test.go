@@ -1,12 +1,14 @@
 package policy_test
 
 import (
+	"encoding/json"
 	"fmt"
 	"os"
 	"path/filepath"
 	"slices"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/ikozinov/mcp-wasi/internal/abi"
 	"github.com/ikozinov/mcp-wasi/internal/bundle"
@@ -704,6 +706,240 @@ func TestEvaluateToolGrantedScopesAndValidateDescribe(t *testing.T) {
 		}
 		if err := policy.CheckCapabilities(badMan, mod); err == nil || !strings.Contains(err.Error(), "capabilities.tools.scopes") {
 			t.Fatalf("expected invalid manifest scope error, got: %v", err)
+		}
+	})
+}
+
+func TestMiddlewarePolicyParsingAndMatcher(t *testing.T) {
+	t.Parallel()
+	dir := t.TempDir()
+	_, pubPath, err := bundle.GenerateKeyPair(dir, "k1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	parsePol := func(t *testing.T, body string) (*policy.Policy, error) {
+		t.Helper()
+		full := fmt.Sprintf("version: \"1\"\ntrusted_keys:\n  k1:\n    algorithm: ed25519\n    public_key_file: %q\n%s", pubPath, body)
+		return policy.Parse([]byte(full), "/repo/configs")
+	}
+
+	t.Run("parses context, defaults.middleware, middlewares, pipeline, and ApplyEagerInitOverride", func(t *testing.T) {
+		raw := `context:
+  defaults:
+    tenant_id: "acme"
+    subject: "alice"
+    roles: ["analyst", "dev"]
+    model_tier: "external"
+  trusted_headers:
+    enabled: false
+    roles: "X-MCP-Roles"
+  state:
+    max_state_bytes: 32768
+    max_state_keys: 64
+    max_taints: 16
+    session_idle_ttl: "15m"
+defaults:
+  middleware:
+    init_mode: "lazy"
+    min_warm: 0
+    pool_size: 6
+    idle_timeout: "2m"
+    max_memory_mb: 64
+    recycle_memory_mb: 32
+    call_timeout: "250ms"
+    drain_timeout: "5s"
+modules:
+  confluence:
+    bundle: "../dist/confl-mcp.mcpw"
+    tags: ["docs", "wiki"]
+middlewares:
+  ks:
+    builtin: "kill_switch"
+    config:
+      read_only: true
+  dry_run:
+    bundle: "../dist/mw-dry-run.mcpwm"
+    failure_policy: "fail_open"
+    limits:
+      min_warm: 1
+      idle_timeout: "0s"
+pipeline:
+  - middleware: "ks"
+  - middleware: "dry_run"
+    instance_id: "confl_dry"
+    failure_policy: "require_approval"
+    match:
+      modules: ["confluence"]
+      tools: ["confluence_*"]
+      scopes: ["*:write", "*:delete"]
+      tags: ["docs"]
+      roles: ["analyst"]
+      tenants: ["acme"]
+      model_tiers: ["external"]
+      args:
+        - path: "meta.space"
+          in: ["PROD", "FIN"]
+        - path: "dry"
+          equals: false
+        - path: "title"
+          glob: "RFC-*"
+        - path: "reason"
+          exists: true
+`
+		pol, pErr := parsePol(t, raw)
+		if pErr != nil {
+			t.Fatalf("Parse failed: %v", pErr)
+		}
+		if pol.Context.EffectiveState.MaxStateBytes != 32768 || pol.Context.EffectiveState.SessionIdleTTL != 15*time.Minute {
+			t.Fatalf("unexpected EffectiveState: %+v", pol.Context.EffectiveState)
+		}
+		if !slices.Equal(pol.Modules["confluence"].Tags, []string{"docs", "wiki"}) {
+			t.Fatalf("unexpected module tags: %v", pol.Modules["confluence"].Tags)
+		}
+		dr := pol.Middlewares["dry_run"]
+		if dr.Bundle != "/repo/dist/mw-dry-run.mcpwm" {
+			t.Fatalf("unexpected resolved bundle path: %s", dr.Bundle)
+		}
+		if dr.EffectiveLimits.InitMode != "lazy" || dr.EffectiveLimits.MinWarm != 1 || dr.EffectiveLimits.PoolSize != 6 || dr.EffectiveLimits.IdleTimeout != 0 {
+			t.Fatalf("unexpected dry_run effective limits: %+v", dr.EffectiveLimits)
+		}
+		if pol.Pipeline[0].EffectiveInstanceID != "ks" || pol.Pipeline[0].EffectiveFailurePolicy != "fail_closed" {
+			t.Fatalf("unexpected step 0 defaults: %+v", pol.Pipeline[0])
+		}
+		if pol.Pipeline[1].EffectiveInstanceID != "confl_dry" || pol.Pipeline[1].EffectiveFailurePolicy != "require_approval" {
+			t.Fatalf("unexpected step 1 overrides: %+v", pol.Pipeline[1])
+		}
+
+		// Matcher tests (dynamic match.args + catalog mode)
+		meta := abi.MWCallMeta{TenantID: "acme", Roles: []string{"analyst"}, ModelTier: "external"}
+		tool := policy.MatchToolInfo{
+			ExposedName:     "confluence_add_comment",
+			RawName:         "add_comment",
+			ModuleID:        "confluence",
+			EffectiveScopes: []string{"comments:write"},
+			Tags:            []string{"docs"},
+		}
+		if policy.MatchStepForCatalog(pol.Pipeline[1], meta, tool) {
+			t.Fatal("expected MatchStepForCatalog to skip step with match.args")
+		}
+		if !policy.MatchStepForCatalog(pol.Pipeline[0], meta, tool) {
+			t.Fatal("expected MatchStepForCatalog to match empty match step")
+		}
+		matchArgs := json.RawMessage(`{"meta":{"space":"PROD"},"dry":false,"title":"RFC-123","reason":"audit"}`)
+		if !policy.MatchStep(pol.Pipeline[1], meta, tool, matchArgs) {
+			t.Fatal("expected MatchStep to match valid args")
+		}
+		mismatchArgs := json.RawMessage(`{"meta":{"space":"DEV"},"dry":false,"title":"RFC-123","reason":"audit"}`)
+		if policy.MatchStep(pol.Pipeline[1], meta, tool, mismatchArgs) {
+			t.Fatal("expected MatchStep to reject mismatched nested arg")
+		}
+
+		pol.ApplyEagerInitOverride()
+		if pol.Middlewares["dry_run"].EffectiveLimits.InitMode != "eager" || pol.Defaults.EffectiveMiddleware.InitMode != "eager" {
+			t.Fatalf("ApplyEagerInitOverride did not update InitMode")
+		}
+	})
+
+	t.Run("validation rejects invalid middleware and pipeline definitions", func(t *testing.T) {
+		invalidCases := []struct {
+			name    string
+			yaml    string
+			wantSub string
+		}{
+			{
+				name: "both bundle and builtin",
+				yaml: `middlewares:
+  bad:
+    bundle: "a.mcpwm"
+    builtin: "kill_switch"
+`,
+				wantSub: "exactly one of bundle or builtin",
+			},
+			{
+				name: "unknown builtin",
+				yaml: `middlewares:
+  bad:
+    builtin: "unknown_mw"
+`,
+				wantSub: "unsupported builtin",
+			},
+			{
+				name: "min_warm > pool_size",
+				yaml: `middlewares:
+  bad:
+    builtin: "kill_switch"
+    limits:
+      min_warm: 5
+      pool_size: 2
+`,
+				wantSub: "min_warm",
+			},
+			{
+				name: "recycle_memory_mb > max_memory_mb",
+				yaml: `middlewares:
+  bad:
+    builtin: "kill_switch"
+    limits:
+      max_memory_mb: 32
+      recycle_memory_mb: 64
+`,
+				wantSub: "recycle_memory_mb",
+			},
+			{
+				name: "duplicate pipeline instance_id",
+				yaml: `middlewares:
+  ks:
+    builtin: "kill_switch"
+pipeline:
+  - middleware: "ks"
+  - middleware: "ks"
+`,
+				wantSub: "duplicate instance_id",
+			},
+			{
+				name: "unknown pipeline middleware",
+				yaml: `pipeline:
+  - middleware: "missing"
+`,
+				wantSub: "unknown middleware",
+			},
+			{
+				name: "arg match with multiple predicates",
+				yaml: `middlewares:
+  ks:
+    builtin: "kill_switch"
+pipeline:
+  - middleware: "ks"
+    match:
+      args:
+        - path: "a"
+          equals: "x"
+          glob: "x*"
+`,
+				wantSub: "exactly one predicate",
+			},
+			{
+				name: "arg match with invalid dot path",
+				yaml: `middlewares:
+  ks:
+    builtin: "kill_switch"
+pipeline:
+  - middleware: "ks"
+    match:
+      args:
+        - path: "a..b"
+          exists: true
+`,
+				wantSub: "empty segment",
+			},
+		}
+
+		for _, tc := range invalidCases {
+			t.Run(tc.name, func(t *testing.T) {
+				if _, pErr := parsePol(t, tc.yaml); pErr == nil || !strings.Contains(pErr.Error(), tc.wantSub) {
+					t.Fatalf("expected error containing %q, got: %v", tc.wantSub, pErr)
+				}
+			})
 		}
 	})
 }

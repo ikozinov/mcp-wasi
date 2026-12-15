@@ -15,8 +15,15 @@ const (
 	// MediaTypeBundleLayer identifies the byte-for-byte signed .mcpw (tar.gz) archive layer.
 	MediaTypeBundleLayer = "application/vnd.mcpw.bundle.v1+tar+gzip"
 
-	// DefaultDescription is the default OCI manifest description annotation.
+	// MediaTypeMiddlewareConfig identifies the informational .mcpwm JSON config blob (OCI 1.0 compatible).
+	MediaTypeMiddlewareConfig = "application/vnd.mcpwm.config.v1+json"
+	// MediaTypeMiddlewareLayer identifies the byte-for-byte signed .mcpwm (tar.gz) archive layer.
+	MediaTypeMiddlewareLayer = "application/vnd.mcpwm.bundle.v1+tar+gzip"
+
+	// DefaultDescription is the default OCI manifest description annotation for .mcpw bundles.
 	DefaultDescription = "Signed mcp-wasi (.mcpw) WASI MCP server bundle"
+	// DefaultMiddlewareDescription is the default OCI manifest description annotation for .mcpwm bundles.
+	DefaultMiddlewareDescription = "Signed mcp-wasi (.mcpwm) WASI middleware bundle"
 
 	// MaxManifestBytes caps OCI manifest JSON size fetched from a registry (1 MiB).
 	MaxManifestBytes int64 = 1 * 1024 * 1024
@@ -30,16 +37,25 @@ const (
 )
 
 // ArtifactConfig is the non-authoritative JSON metadata stored in the OCI config blob.
-// Security decisions MUST rely exclusively on the signed manifest.yaml inside the .mcpw layer.
+// Security decisions MUST rely exclusively on the signed manifest.yaml inside the bundle layer.
 type ArtifactConfig struct {
-	SchemaVersion string               `json:"schema_version"`
-	Name          string               `json:"name"`
-	Version       string               `json:"version"`
-	ABIVersion    uint32               `json:"abi_version"`
-	WasmSHA256    string               `json:"wasm_sha256"`
-	BuiltAt       string               `json:"built_at"`
-	Signature     ArtifactSignature    `json:"signature"`
-	Capabilities  ArtifactCapabilities `json:"capabilities,omitzero"`
+	SchemaVersion string                  `json:"schema_version"`
+	Kind          string                  `json:"kind"`
+	Name          string                  `json:"name"`
+	Version       string                  `json:"version"`
+	ABIVersion    uint32                  `json:"abi_version"`
+	WasmSHA256    string                  `json:"wasm_sha256"`
+	ConfigSHA256  string                  `json:"config_sha256,omitempty"`
+	BuiltAt       string                  `json:"built_at"`
+	Signature     ArtifactSignature       `json:"signature"`
+	Middleware    *ArtifactMiddlewareMeta `json:"middleware,omitempty"`
+	Capabilities  ArtifactCapabilities    `json:"capabilities,omitzero"`
+}
+
+// ArtifactMiddlewareMeta mirrors bundle.MiddlewareSpec with JSON tags.
+type ArtifactMiddlewareMeta struct {
+	Hooks                []string `json:"hooks"`
+	DefaultFailurePolicy string   `json:"default_failure_policy,omitempty"`
 }
 
 // ArtifactSignature records informational signature metadata from manifest.sig.
@@ -107,17 +123,27 @@ func artifactConfigFromBundle(b *bundle.Bundle) ArtifactConfig {
 			Optional:  m.Optional,
 		})
 	}
+	var mwMeta *ArtifactMiddlewareMeta
+	if b.Manifest.Middleware != nil {
+		mwMeta = &ArtifactMiddlewareMeta{
+			Hooks:                append([]string(nil), b.Manifest.Middleware.Hooks...),
+			DefaultFailurePolicy: b.Manifest.Middleware.DefaultFailurePolicy,
+		}
+	}
 	return ArtifactConfig{
 		SchemaVersion: b.Manifest.SchemaVersion,
+		Kind:          b.Manifest.Kind,
 		Name:          b.Manifest.Name,
 		Version:       b.Manifest.Version,
 		ABIVersion:    b.Manifest.ABIVersion,
 		WasmSHA256:    b.Manifest.WasmSHA256,
+		ConfigSHA256:  b.Manifest.ConfigSHA256,
 		BuiltAt:       b.Manifest.BuiltAt,
 		Signature: ArtifactSignature{
 			KeyID:     b.Signature.KeyID,
 			Algorithm: b.Signature.Algorithm,
 		},
+		Middleware: mwMeta,
 		Capabilities: ArtifactCapabilities{
 			HTTP: ArtifactHTTPCapability{
 				Domains:          append([]string(nil), b.Manifest.Capabilities.HTTP.Domains...),

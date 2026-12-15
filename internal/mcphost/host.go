@@ -19,6 +19,7 @@ import (
 
 	"github.com/ikozinov/mcp-wasi/internal/abi"
 	"github.com/ikozinov/mcp-wasi/internal/dlp"
+	"github.com/ikozinov/mcp-wasi/internal/middleware"
 	"github.com/ikozinov/mcp-wasi/internal/policy"
 	"github.com/ikozinov/mcp-wasi/internal/provider"
 	"github.com/ikozinov/mcp-wasi/internal/updater"
@@ -34,11 +35,15 @@ const (
 
 // Config configures the MCP Host.
 type Config struct {
-	Mode           Mode
-	Policy         *policy.Policy
-	SingleModuleID string
-	HTTPTransport  http.RoundTripper
-	Logger         *slog.Logger
+	Mode                Mode
+	Policy              *policy.Policy
+	SingleModuleID      string
+	HTTPTransport       http.RoundTripper
+	ApprovalHandler     middleware.ApprovalHandler
+	AuditSink           middleware.AuditSink
+	ResponseCache       middleware.ResponseCache
+	WorkspaceSpillStore middleware.WorkspaceSpillStore
+	Logger              *slog.Logger
 }
 
 type managedSlot struct {
@@ -47,19 +52,30 @@ type managedSlot struct {
 	slot       *updater.ModuleSlot
 }
 
+type exposedToolMeta struct {
+	moduleID        string
+	rawName         string
+	spec            abi.ToolSpec
+	effectiveScopes []string
+	tags            []string
+}
+
 // Host bridges verified WASI ModuleSlots to an MCPServer (stdio or Streamable HTTP).
 type Host struct {
 	mode      Mode
+	policy    *policy.Policy
 	logger    *slog.Logger
 	mcpServer *server.MCPServer
+	mwEngine  *middleware.Engine
 
-	slots      []managedSlot
-	mu         sync.RWMutex
-	prefixes   map[string]string
-	descs      map[string]abi.DescribeResponse
-	toolScopes map[string]map[string][]string
-	syncMu     sync.Mutex
-	closing    bool
+	slots       []managedSlot
+	mu          sync.RWMutex
+	prefixes    map[string]string
+	descs       map[string]abi.DescribeResponse
+	toolScopes  map[string]map[string][]string
+	exposedMeta map[string]exposedToolMeta
+	syncMu      sync.Mutex
+	closing     bool
 }
 
 // NewHost initializes module slots from Policy (fail-closed) and builds the MCPServer.
@@ -82,12 +98,27 @@ func NewHost(ctx context.Context, cfg Config) (*Host, error) {
 		return nil, err
 	}
 
+	mwEngine, err := middleware.NewEngine(ctx, middleware.EngineConfig{
+		Policy:              cfg.Policy,
+		ApprovalHandler:     cfg.ApprovalHandler,
+		AuditSink:           cfg.AuditSink,
+		ResponseCache:       cfg.ResponseCache,
+		WorkspaceSpillStore: cfg.WorkspaceSpillStore,
+		Logger:              logger,
+	})
+	if err != nil {
+		return nil, fmt.Errorf("init middleware engine: %w", err)
+	}
+
 	h := &Host{
-		mode:       cfg.Mode,
-		logger:     logger,
-		prefixes:   make(map[string]string, len(moduleIDs)),
-		descs:      make(map[string]abi.DescribeResponse, len(moduleIDs)),
-		toolScopes: make(map[string]map[string][]string, len(moduleIDs)),
+		mode:        cfg.Mode,
+		policy:      cfg.Policy,
+		logger:      logger,
+		mwEngine:    mwEngine,
+		prefixes:    make(map[string]string, len(moduleIDs)),
+		descs:       make(map[string]abi.DescribeResponse, len(moduleIDs)),
+		toolScopes:  make(map[string]map[string][]string, len(moduleIDs)),
+		exposedMeta: make(map[string]exposedToolMeta),
 	}
 	for _, id := range moduleIDs {
 		h.prefixes[id] = effectivePrefix(cfg.Mode, id, cfg.Policy.Modules[id].ToolPrefix)
@@ -106,11 +137,17 @@ func NewHost(ctx context.Context, cfg Config) (*Host, error) {
 	hooks.AddBeforeReadResource(func(hookCtx context.Context, _ any, _ *mcp.ReadResourceRequest) {
 		h.ensureAllLatest(hookCtx)
 	})
+	hooks.AddOnUnregisterSession(func(_ context.Context, session server.ClientSession) {
+		if session != nil {
+			h.mwEngine.CleanupSession(session.SessionID())
+		}
+	})
 
 	h.mcpServer = server.NewMCPServer(
 		"mcp-wasi",
 		"0.1.0",
 		server.WithHooks(hooks),
+		server.WithToolFilter(h.filterTools),
 		server.WithToolCapabilities(true),
 		server.WithResourceCapabilities(false, false),
 	)
@@ -255,6 +292,9 @@ func (h *Host) ensureAllLatest(ctx context.Context) {
 			h.logger.WarnContext(ctx, "EnsureLatest error", "module", ms.id, "error", err.Error())
 		}
 	}
+	if h.mwEngine != nil && h.mwEngine.EnsureAllLatest(ctx) {
+		h.syncServerRegistry()
+	}
 }
 
 func (h *Host) onSlotToolsChanged(moduleID string, newDesc abi.DescribeResponse) {
@@ -299,6 +339,7 @@ func (h *Host) syncServerRegistry() {
 
 	var serverTools []server.ServerTool
 	var serverTemplates []server.ServerResourceTemplate
+	nextExposedMeta := make(map[string]exposedToolMeta)
 
 	for _, ms := range slots {
 		desc, ok := descs[ms.id]
@@ -306,20 +347,30 @@ func (h *Host) syncServerRegistry() {
 			continue
 		}
 		modScopes := toolScopes[ms.id]
+		modTags := h.policy.Modules[ms.id].Tags
 		for _, tool := range desc.Tools {
 			exposedName := ms.toolPrefix + tool.Name
 			rawName := tool.Name
 			slotRef := ms.slot
+			effScopes := modScopes[rawName]
+			combinedTags := combineTags(modTags, tool.Tags)
 
 			schema := tool.InputSchema
 			if len(schema) == 0 {
 				schema = json.RawMessage(`{"type":"object","properties":{}}`)
 			}
 			mcpTool := mcp.NewToolWithRawSchema(exposedName, tool.Description, schema)
-			mcpTool.Annotations = deriveMCPAnnotations(tool, modScopes[rawName])
+			mcpTool.Annotations = deriveMCPAnnotations(tool, effScopes)
+			nextExposedMeta[exposedName] = exposedToolMeta{
+				moduleID:        ms.id,
+				rawName:         rawName,
+				spec:            tool,
+				effectiveScopes: slices.Clone(effScopes),
+				tags:            combinedTags,
+			}
 			serverTools = append(serverTools, server.ServerTool{
 				Tool:    mcpTool,
-				Handler: h.makeToolHandler(slotRef, rawName),
+				Handler: h.makeToolHandler(slotRef, ms.id, exposedName, rawName),
 			})
 		}
 		for _, rt := range desc.ResourceTemplates {
@@ -339,8 +390,104 @@ func (h *Host) syncServerRegistry() {
 		}
 	}
 
+	h.mu.Lock()
+	h.exposedMeta = nextExposedMeta
+	h.mu.Unlock()
+
 	h.mcpServer.SetTools(serverTools...)
 	h.mcpServer.SetResourceTemplates(serverTemplates...)
+}
+
+func combineTags(modTags, toolTags []string) []string {
+	if len(modTags) == 0 && len(toolTags) == 0 {
+		return nil
+	}
+	seen := make(map[string]struct{}, len(modTags)+len(toolTags))
+	out := make([]string, 0, len(modTags)+len(toolTags))
+	for _, t := range modTags {
+		if _, ok := seen[t]; !ok && t != "" {
+			seen[t] = struct{}{}
+			out = append(out, t)
+		}
+	}
+	for _, t := range toolTags {
+		if _, ok := seen[t]; !ok && t != "" {
+			seen[t] = struct{}{}
+			out = append(out, t)
+		}
+	}
+	return out
+}
+
+func (h *Host) filterTools(ctx context.Context, tools []mcp.Tool) []mcp.Tool {
+	if h.mwEngine == nil || !h.mwEngine.HasFilterTools() || len(tools) == 0 {
+		return tools
+	}
+
+	h.mu.RLock()
+	metaSnap := make(map[string]exposedToolMeta, len(h.exposedMeta))
+	maps.Copy(metaSnap, h.exposedMeta)
+	h.mu.RUnlock()
+
+	toolByName := make(map[string]mcp.Tool, len(tools))
+	exposed := make([]abi.MWExposedTool, 0, len(tools))
+	for _, t := range tools {
+		toolByName[t.Name] = t
+		em := metaSnap[t.Name]
+		schema := t.RawInputSchema
+		if len(schema) == 0 {
+			schema, _ = json.Marshal(t.InputSchema)
+		}
+		exposed = append(exposed, abi.MWExposedTool{
+			Name:            t.Name,
+			ModuleID:        em.moduleID,
+			RawName:         em.rawName,
+			Description:     t.Description,
+			InputSchema:     schema,
+			EffectiveScopes: slices.Clone(em.effectiveScopes),
+			Tags:            slices.Clone(em.tags),
+			Annotations:     em.spec.Annotations,
+		})
+	}
+
+	sid := resolveSessionID(ctx)
+	callMeta := h.buildCallMeta(ctx, sid)
+	filtered := h.mwEngine.FilterTools(ctx, sid, callMeta, exposed)
+
+	out := make([]mcp.Tool, 0, len(filtered))
+	for _, ft := range filtered {
+		orig, ok := toolByName[ft.Name]
+		if !ok {
+			continue
+		}
+		em := metaSnap[ft.Name]
+		orig.Description = ft.Description
+		if len(ft.InputSchema) > 0 {
+			orig.RawInputSchema = ft.InputSchema
+			orig.InputSchema = mcp.ToolInputSchema{}
+		}
+		// Enforce REQ-006 safety clamping after middleware patches so a middleware
+		// can never weaken readOnlyHint/destructiveHint invariants.
+		clampedSpec := em.spec
+		clampedSpec.Annotations = mergeClampedAnnotations(em.spec.Annotations, ft.Annotations)
+		orig.Annotations = deriveMCPAnnotations(clampedSpec, em.effectiveScopes)
+		out = append(out, orig)
+	}
+	return out
+}
+
+func mergeClampedAnnotations(orig, patched *abi.ToolAnnotations) *abi.ToolAnnotations {
+	if patched == nil {
+		return orig
+	}
+	merged := *patched
+	if orig != nil && orig.ReadOnlyHint != nil && !*orig.ReadOnlyHint {
+		merged.ReadOnlyHint = new(false)
+	}
+	if orig != nil && orig.DestructiveHint != nil && *orig.DestructiveHint {
+		merged.DestructiveHint = new(true)
+	}
+	return &merged
 }
 
 func deriveMCPAnnotations(tool abi.ToolSpec, effectiveScopes []string) mcp.ToolAnnotation {
@@ -386,20 +533,42 @@ func deriveMCPAnnotations(tool abi.ToolSpec, effectiveScopes []string) mcp.ToolA
 	return ann
 }
 
-func (h *Host) makeToolHandler(slot *updater.ModuleSlot, rawToolName string) server.ToolHandlerFunc {
+func (h *Host) makeToolHandler(slot *updater.ModuleSlot, moduleID, exposedName, rawToolName string) server.ToolHandlerFunc {
 	return func(ctx context.Context, req mcp.CallToolRequest) (*mcp.CallToolResult, error) {
 		argsJSON, err := json.Marshal(req.GetArguments())
 		if err != nil {
 			return mcp.NewToolResultError(fmt.Sprintf("marshal arguments: %v", err)), nil
 		}
-		resp, err := slot.CallTool(ctx, abi.CallToolRequest{
-			Name:      rawToolName,
-			Arguments: argsJSON,
+
+		h.mu.RLock()
+		em := h.exposedMeta[exposedName]
+		h.mu.RUnlock()
+
+		sid := resolveSessionID(ctx)
+		callMeta := h.buildCallMeta(ctx, sid)
+		res := h.mwEngine.ExecuteCall(ctx, middleware.CallRequest{
+			SessionID:       sid,
+			ModuleID:        moduleID,
+			Tool:            exposedName,
+			RawTool:         rawToolName,
+			EffectiveScopes: slices.Clone(em.effectiveScopes),
+			Tags:            slices.Clone(em.tags),
+			Args:            argsJSON,
+			Meta:            callMeta,
+		}, func(callCtx context.Context, finalArgs json.RawMessage) (abi.CallToolResponse, error) {
+			return slot.CallTool(callCtx, abi.CallToolRequest{
+				Name:      rawToolName,
+				Arguments: finalArgs,
+			})
 		})
-		if err != nil {
-			return mcp.NewToolResultError(err.Error()), nil
+
+		mcpRes := toMCPCallToolResult(res.Response)
+		if res.EscalateModel != "" {
+			mcpRes.Meta = mcp.NewMetaFromMap(map[string]any{
+				"escalate_model": res.EscalateModel,
+			})
 		}
-		return toMCPCallToolResult(resp), nil
+		return mcpRes, nil
 	}
 }
 
@@ -460,6 +629,7 @@ func (h *Host) ServeStdio(ctx context.Context, stdin io.Reader, stdout io.Writer
 	errLog := slog.NewLogLogger(h.logger.Handler(), slog.LevelError)
 	srv := server.NewStdioServer(h.mcpServer)
 	server.WithErrorLogger(errLog)(srv)
+	server.WithStdioContextFunc(withStdioTransport)(srv)
 	return srv.Listen(ctx, stdin, stdout)
 }
 
@@ -468,7 +638,11 @@ func (h *Host) HTTPHandler(endpointPath string) http.Handler {
 	if endpointPath == "" {
 		endpointPath = "/mcp"
 	}
-	return server.NewStreamableHTTPServer(h.mcpServer, server.WithEndpointPath(endpointPath))
+	return server.NewStreamableHTTPServer(
+		h.mcpServer,
+		server.WithEndpointPath(endpointPath),
+		server.WithHTTPContextFunc(h.httpContextFunc),
+	)
 }
 
 // ServeHTTP listens on addr, serves Streamable HTTP at endpointPath, and shuts down gracefully on ctx.Done().
@@ -491,7 +665,11 @@ func (h *Host) ServeListener(ctx context.Context, ln net.Listener, endpointPath 
 	if endpointPath == "" {
 		endpointPath = "/mcp"
 	}
-	streamable := server.NewStreamableHTTPServer(h.mcpServer, server.WithEndpointPath(endpointPath))
+	streamable := server.NewStreamableHTTPServer(
+		h.mcpServer,
+		server.WithEndpointPath(endpointPath),
+		server.WithHTTPContextFunc(h.httpContextFunc),
+	)
 	httpSrv := &http.Server{
 		Handler:           streamable,
 		ReadHeaderTimeout: 10 * time.Second,
@@ -541,6 +719,11 @@ func (h *Host) Close(ctx context.Context) error {
 	var firstErr error
 	for _, ms := range slots {
 		if err := ms.slot.Close(ctx); err != nil && firstErr == nil {
+			firstErr = err
+		}
+	}
+	if h.mwEngine != nil {
+		if err := h.mwEngine.Close(ctx); err != nil && firstErr == nil {
 			firstErr = err
 		}
 	}

@@ -24,6 +24,7 @@ import (
 )
 
 const helloV1Manifest = `schema_version: "1"
+kind: "tool"
 name: "hello"
 version: "1.0.0"
 abi_version: 1
@@ -34,6 +35,7 @@ capabilities:
 `
 
 const helloV2Manifest = `schema_version: "1"
+kind: "tool"
 name: "hello"
 version: "2.0.0"
 abi_version: 1
@@ -44,6 +46,7 @@ capabilities:
 `
 
 const evilManifestOK = `schema_version: "1"
+kind: "tool"
 name: "evil-module"
 version: "1.0.0"
 abi_version: 1
@@ -60,6 +63,7 @@ capabilities:
 `
 
 const evilManifestEscalate = `schema_version: "1"
+kind: "tool"
 name: "evil-module"
 version: "2.0.0"
 abi_version: 1
@@ -417,6 +421,7 @@ func TestDomainFromConfigColdStartAndKeepPrevious(t *testing.T) {
 	keys := testutil.GenerateTestKeys(t, dir, "dev")
 
 	const cfgManifestV1 = `schema_version: "1"
+kind: "tool"
 name: "selfhosted"
 version: "1.0.0"
 abi_version: 1
@@ -432,6 +437,7 @@ capabilities:
       - "read"
 `
 	const cfgManifestV2Bad = `schema_version: "1"
+kind: "tool"
 name: "selfhosted"
 version: "2.0.0"
 abi_version: 1
@@ -535,6 +541,7 @@ func TestToolScopesEnforcementAndFailClosed(t *testing.T) {
 	keys := testutil.GenerateTestKeys(t, dir, "dev")
 
 	const evilManifestMissingScope = `schema_version: "1"
+kind: "tool"
 name: "evil-module"
 version: "2.0.0"
 abi_version: 1

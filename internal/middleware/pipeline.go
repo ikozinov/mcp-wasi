@@ -1,0 +1,909 @@
+package middleware
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"log/slog"
+	"maps"
+	"slices"
+	"strings"
+	"sync/atomic"
+	"time"
+
+	"github.com/ikozinov/mcp-wasi/internal/abi"
+	"github.com/ikozinov/mcp-wasi/internal/policy"
+	"github.com/ikozinov/mcp-wasi/internal/updater"
+)
+
+const (
+	maxAuditKeys      = 64
+	maxAuditValueSize = 1024
+)
+
+// ToolInvoker executes the target .mcpw tool after pre_call middleware succeeds.
+type ToolInvoker func(ctx context.Context, finalArgs json.RawMessage) (abi.CallToolResponse, error)
+
+// CallRequest carries tool metadata, caller meta, session ID, and arguments into Engine.ExecuteCall.
+type CallRequest struct {
+	CallID          string
+	SessionID       string
+	ModuleID        string
+	Tool            string
+	RawTool         string
+	EffectiveScopes []string
+	Tags            []string
+	Args            json.RawMessage
+	Meta            abi.MWCallMeta
+}
+
+// CallResult is returned by Engine.ExecuteCall.
+type CallResult struct {
+	Response      abi.CallToolResponse
+	CallOrigin    string
+	EscalateModel string
+}
+
+// EngineConfig configures the middleware Onion Pipeline Engine.
+type EngineConfig struct {
+	Policy              *policy.Policy
+	ApprovalHandler     ApprovalHandler
+	AuditSink           AuditSink
+	ResponseCache       ResponseCache
+	WorkspaceSpillStore WorkspaceSpillStore
+	Trigger             updater.UpdateTrigger
+	Logger              *slog.Logger
+}
+
+type pipelineStep struct {
+	pol policy.PipelineStepPolicy
+	mw  Middleware
+}
+
+// Engine executes ordered middleware steps across filter_tools, pre_call, and post_call.
+type Engine struct {
+	steps    []pipelineStep
+	store    *StateStore
+	stateCfg policy.EffectiveStatePolicy
+	approval ApprovalHandler
+	audit    AuditSink
+	cache    ResponseCache
+	spill    WorkspaceSpillStore
+	logger   *slog.Logger
+	callSeq  atomic.Uint64
+}
+
+// NewEngine builds and cold-start verifies all enabled middleware steps from cfg.Policy.
+func NewEngine(ctx context.Context, cfg EngineConfig) (*Engine, error) {
+	if cfg.Policy == nil {
+		return nil, errors.New("policy is required")
+	}
+	logger := cfg.Logger
+	if logger == nil {
+		logger = slog.New(slog.DiscardHandler)
+	}
+	approval := cfg.ApprovalHandler
+	if approval == nil {
+		approval = FailClosedApprovalHandler{}
+	}
+	audit := cfg.AuditSink
+	if audit == nil {
+		audit = SlogAuditSink{Logger: logger}
+	}
+	cache := cfg.ResponseCache
+	if cache == nil {
+		cache = NoopCache{}
+	}
+	spill := cfg.WorkspaceSpillStore
+	if spill == nil {
+		spill = NoopSpillStore{Logger: logger}
+	}
+
+	e := &Engine{
+		store:    NewStateStore(cfg.Policy.Context.EffectiveState),
+		stateCfg: cfg.Policy.Context.EffectiveState,
+		approval: approval,
+		audit:    audit,
+		cache:    cache,
+		spill:    spill,
+		logger:   logger,
+	}
+
+	cleanupOnErr := true
+	defer func() {
+		if cleanupOnErr {
+			_ = e.Close(context.WithoutCancel(ctx))
+		}
+	}()
+
+	for _, stepPol := range cfg.Policy.Pipeline {
+		if !stepPol.IsEnabled() {
+			continue
+		}
+		def, ok := cfg.Policy.Middlewares[stepPol.Middleware]
+		if !ok {
+			return nil, fmt.Errorf("pipeline middleware %q not found", stepPol.Middleware)
+		}
+		mw, err := buildStepMiddleware(ctx, cfg, stepPol, def, logger)
+		if err != nil {
+			return nil, err
+		}
+		e.steps = append(e.steps, pipelineStep{pol: stepPol, mw: mw})
+	}
+
+	cleanupOnErr = false
+	return e, nil
+}
+
+func buildStepMiddleware(
+	ctx context.Context,
+	cfg EngineConfig,
+	stepPol policy.PipelineStepPolicy,
+	def policy.MiddlewareDefPolicy,
+	logger *slog.Logger,
+) (Middleware, error) {
+	if def.Builtin != "" {
+		return NewBuiltin(def.Builtin, stepPol.EffectiveInstanceID, stepPol.Config, def.Config)
+	}
+	slot := NewMiddlewareSlot(SlotConfig{
+		InstanceID:   stepPol.EffectiveInstanceID,
+		MiddlewareID: stepPol.Middleware,
+		BundlePath:   def.Bundle,
+		TrustedKeys:  cfg.Policy.ResolvedKeys,
+		Limits:       def.EffectiveLimits,
+		MWDefConfig:  def.Config,
+		StepConfig:   stepPol.Config,
+		Trigger:      cfg.Trigger,
+		Logger:       logger,
+	})
+	if err := slot.LoadInitial(ctx); err != nil {
+		return nil, err
+	}
+	return slot, nil
+}
+
+// HasFilterTools reports whether any enabled pipeline step declares filter_tools.
+func (e *Engine) HasFilterTools() bool {
+	for _, s := range e.steps {
+		if s.mw.HasHook(abi.MWHookFilterTools) {
+			return true
+		}
+	}
+	return false
+}
+
+// EnsureAllLatest checks all middleware slots for in-place bundle updates.
+// Returns true if any updated middleware declares filter_tools.
+func (e *Engine) EnsureAllLatest(ctx context.Context) bool {
+	filterChanged := false
+	for _, s := range e.steps {
+		updated, err := s.mw.EnsureLatest(ctx)
+		if err != nil {
+			e.logger.WarnContext(ctx, "middleware EnsureLatest failed",
+				"instance_id", s.pol.EffectiveInstanceID,
+				"error", err.Error(),
+			)
+			continue
+		}
+		if updated {
+			filterChanged = true
+		}
+	}
+	return filterChanged
+}
+
+// CleanupSession deletes all middleware state and taints for sessionID.
+func (e *Engine) CleanupSession(sessionID string) {
+	if sessionID != "" {
+		e.store.DeleteSession(sessionID)
+	}
+}
+
+// Close drains and closes all middleware slots.
+func (e *Engine) Close(ctx context.Context) error {
+	var firstErr error
+	for _, s := range e.steps {
+		if err := s.mw.Close(ctx); err != nil && firstErr == nil {
+			firstErr = err
+		}
+	}
+	return firstErr
+}
+
+// FilterTools runs all matching filter_tools hooks in pipeline order.
+func (e *Engine) FilterTools(
+	ctx context.Context,
+	sessionID string,
+	meta abi.MWCallMeta,
+	baseTools []abi.MWExposedTool,
+) []abi.MWExposedTool {
+	if len(e.steps) == 0 || len(baseTools) == 0 {
+		return baseTools
+	}
+	activeStore, sid := e.sessionStore(sessionID)
+	current := slices.Clone(baseTools)
+
+	for _, step := range e.steps {
+		if !step.mw.HasHook(abi.MWHookFilterTools) || len(step.pol.Match.Args) > 0 {
+			continue
+		}
+		current = e.applyFilterStep(ctx, activeStore, sid, meta, step, current)
+	}
+	return current
+}
+
+func (e *Engine) applyFilterStep(
+	ctx context.Context,
+	activeStore *StateStore,
+	sid string,
+	meta abi.MWCallMeta,
+	step pipelineStep,
+	tools []abi.MWExposedTool,
+) []abi.MWExposedTool {
+	_, taints := activeStore.Snapshot(sid, step.pol.EffectiveInstanceID)
+	stepMeta := mergeMetaTaints(meta, taints)
+
+	matched := make([]abi.MWExposedTool, 0, len(tools))
+	matchedNames := make(map[string]struct{}, len(tools))
+	for _, t := range tools {
+		info := policy.MatchToolInfo{
+			ExposedName:     t.Name,
+			RawName:         t.RawName,
+			ModuleID:        t.ModuleID,
+			EffectiveScopes: t.EffectiveScopes,
+			Tags:            t.Tags,
+		}
+		if policy.MatchStepForCatalog(step.pol, stepMeta, info) {
+			matched = append(matched, t)
+			matchedNames[t.Name] = struct{}{}
+		}
+	}
+	if len(matched) == 0 {
+		return tools
+	}
+
+	mwState, _ := activeStore.Snapshot(sid, step.pol.EffectiveInstanceID)
+	resp, err := step.mw.FilterTools(ctx, abi.MWFilterToolsRequest{
+		Meta:    stepMeta,
+		MWState: mwState,
+		Tools:   matched,
+	})
+	if err == nil {
+		err = validateFilterPatches(resp.Patches, matchedNames)
+	}
+	if err == nil {
+		err = applyEffects(activeStore, sid, step.pol.EffectiveInstanceID, resp.Effects, nil, nil)
+	}
+	if err != nil {
+		return e.handleFilterFailure(ctx, step, err, tools, matchedNames)
+	}
+	return applyFilterPatches(tools, matchedNames, resp.Patches)
+}
+
+func (e *Engine) handleFilterFailure(
+	ctx context.Context,
+	step pipelineStep,
+	err error,
+	tools []abi.MWExposedTool,
+	matchedNames map[string]struct{},
+) []abi.MWExposedTool {
+	e.recordAlert(ctx, "", "", step.pol.EffectiveInstanceID, "", "", "", err.Error())
+	if step.pol.EffectiveFailurePolicy == policy.FailurePolicyFailOpen {
+		return tools
+	}
+	// fail_closed or require_approval: hide all matched tools so unfiltered catalog never leaks.
+	out := make([]abi.MWExposedTool, 0, len(tools))
+	for _, t := range tools {
+		if _, isMatched := matchedNames[t.Name]; isMatched {
+			continue
+		}
+		out = append(out, t)
+	}
+	return out
+}
+
+func validateFilterPatches(patches []abi.MWToolPatch, matchedNames map[string]struct{}) error {
+	for _, p := range patches {
+		if _, ok := matchedNames[p.Name]; !ok {
+			return fmt.Errorf("filter_tools patch targets unmatched tool %q", p.Name)
+		}
+		if len(p.InputSchema) > 0 && !isValidJSONObject(p.InputSchema) {
+			return fmt.Errorf("filter_tools patch for %q has invalid input_schema JSON object", p.Name)
+		}
+	}
+	return nil
+}
+
+func applyFilterPatches(
+	tools []abi.MWExposedTool,
+	matchedNames map[string]struct{},
+	patches []abi.MWToolPatch,
+) []abi.MWExposedTool {
+	if len(patches) == 0 {
+		return tools
+	}
+	patchMap := make(map[string]abi.MWToolPatch, len(patches))
+	for _, p := range patches {
+		patchMap[p.Name] = p
+	}
+	out := make([]abi.MWExposedTool, 0, len(tools))
+	for _, t := range tools {
+		p, ok := patchMap[t.Name]
+		if !ok {
+			out = append(out, t)
+			continue
+		}
+		if _, isMatched := matchedNames[t.Name]; !isMatched {
+			out = append(out, t)
+			continue
+		}
+		if p.Hide {
+			continue
+		}
+		if p.Description != nil {
+			t.Description = *p.Description
+		}
+		if len(p.InputSchema) > 0 {
+			t.InputSchema = slices.Clone(p.InputSchema)
+		}
+		if p.Annotations != nil {
+			t.Annotations = p.Annotations
+		}
+		out = append(out, t)
+	}
+	return out
+}
+
+type callExecutionState struct {
+	callID       string
+	sid          string
+	store        *StateStore
+	req          CallRequest
+	toolInfo     policy.MatchToolInfo
+	currentArgs  json.RawMessage
+	entered      []pipelineStep
+	fingerprints []StepFingerprint
+	auditTags    map[string]string
+	hints        abi.MWHints
+	hasHints     bool
+	resp         abi.CallToolResponse
+	callOrigin   string
+	durationMS   int64
+	shortCircuit bool
+	cacheKey     string
+}
+
+// ExecuteCall runs the full Onion Pipeline (pre_call -> cache/tool -> post_call unwind -> hints/audit).
+func (e *Engine) ExecuteCall(ctx context.Context, req CallRequest, invoker ToolInvoker) CallResult {
+	activeStore, sid := e.sessionStore(req.SessionID)
+	callID := req.CallID
+	if callID == "" {
+		callID = fmt.Sprintf("call-%d", e.callSeq.Add(1))
+	}
+
+	st := &callExecutionState{
+		callID:      callID,
+		sid:         sid,
+		store:       activeStore,
+		req:         req,
+		currentArgs: canonicalJSON(req.Args),
+		auditTags:   make(map[string]string),
+		toolInfo: policy.MatchToolInfo{
+			ExposedName:     req.Tool,
+			RawName:         req.RawTool,
+			ModuleID:        req.ModuleID,
+			EffectiveScopes: req.EffectiveScopes,
+			Tags:            req.Tags,
+		},
+	}
+
+	e.runPreCallPhase(ctx, st)
+	if !st.shortCircuit {
+		e.invokeToolOrCache(ctx, st, invoker)
+	}
+	e.runPostCallPhase(ctx, st)
+	e.applyFinalHintsAndAudit(ctx, st)
+
+	return CallResult{
+		Response:      st.resp,
+		CallOrigin:    st.callOrigin,
+		EscalateModel: st.hints.EscalateModel,
+	}
+}
+
+func (e *Engine) runPreCallPhase(ctx context.Context, st *callExecutionState) {
+	for _, step := range e.steps {
+		if _, err := step.mw.EnsureLatest(ctx); err != nil {
+			e.logger.WarnContext(ctx, "middleware EnsureLatest failed", "instance_id", step.pol.EffectiveInstanceID, "error", err.Error())
+		}
+
+		taints := st.store.Taints(st.sid)
+		meta := mergeMetaTaints(st.req.Meta, taints)
+		if !policy.MatchStep(step.pol, meta, st.toolInfo, st.currentArgs) {
+			continue
+		}
+
+		st.fingerprints = append(st.fingerprints, StepFingerprint{
+			InstanceID:  step.pol.EffectiveInstanceID,
+			Fingerprint: step.mw.Fingerprint(),
+		})
+
+		if !step.mw.HasHook(abi.MWHookPreCall) {
+			st.entered = append(st.entered, step)
+			continue
+		}
+
+		if stop := e.executePreCallStep(ctx, st, step, meta); stop {
+			st.shortCircuit = true
+			return
+		}
+	}
+}
+
+func (e *Engine) executePreCallStep(
+	ctx context.Context,
+	st *callExecutionState,
+	step pipelineStep,
+	meta abi.MWCallMeta,
+) bool {
+	mwState, _ := st.store.Snapshot(st.sid, step.pol.EffectiveInstanceID)
+	env := abi.MWCallEnvelope{
+		CallID:          st.callID,
+		Tool:            st.req.Tool,
+		ModuleID:        st.req.ModuleID,
+		RawTool:         st.req.RawTool,
+		EffectiveScopes: slices.Clone(st.req.EffectiveScopes),
+		Tags:            slices.Clone(st.req.Tags),
+		Args:            slices.Clone(st.currentArgs),
+		Meta:            meta,
+		MWState:         mwState,
+	}
+
+	verdict, err := step.mw.PreCall(ctx, env)
+	if err == nil {
+		err = validatePreCallVerdict(verdict)
+	}
+	if err == nil {
+		err = applyEffects(st.store, st.sid, step.pol.EffectiveInstanceID, verdict.Effects, st.auditTags, &st.hints)
+		if verdict.Effects != nil && verdict.Effects.Hints != nil {
+			st.hasHints = true
+		}
+	}
+	if err != nil {
+		return e.handlePreCallError(ctx, st, step, meta, err)
+	}
+
+	return e.applyPreCallVerdict(ctx, st, step, meta, verdict)
+}
+
+func (e *Engine) handlePreCallError(
+	ctx context.Context,
+	st *callExecutionState,
+	step pipelineStep,
+	meta abi.MWCallMeta,
+	err error,
+) bool {
+	e.recordAlert(ctx, st.callID, st.req.SessionID, step.pol.EffectiveInstanceID, st.req.ModuleID, st.req.Tool, st.req.RawTool, err.Error())
+	switch step.pol.EffectiveFailurePolicy {
+	case policy.FailurePolicyFailOpen:
+		return false
+	case policy.FailurePolicyRequireApproval:
+		dec, appErr := e.approval.RequestApproval(ctx, ApprovalRequest{
+			CallID:     st.callID,
+			SessionID:  st.req.SessionID,
+			InstanceID: step.pol.EffectiveInstanceID,
+			ModuleID:   st.req.ModuleID,
+			Tool:       st.req.Tool,
+			RawTool:    st.req.RawTool,
+			Reason:     fmt.Sprintf("middleware %s failed: %v", step.pol.EffectiveInstanceID, err),
+			Meta:       meta,
+		})
+		if appErr == nil && dec.Approved {
+			return false
+		}
+		st.resp, st.callOrigin = approvalFailureResponse(dec, appErr)
+		return true
+	default:
+		msg := fmt.Sprintf("middleware %q failed (fail_closed): %v", step.pol.EffectiveInstanceID, err)
+		st.resp = makeErrorToolResponse(msg)
+		st.callOrigin = abi.MWOriginMWError
+		return true
+	}
+}
+
+func (e *Engine) applyPreCallVerdict(
+	ctx context.Context,
+	st *callExecutionState,
+	step pipelineStep,
+	meta abi.MWCallMeta,
+	verdict abi.MWVerdict,
+) bool {
+	switch verdict.Action {
+	case abi.MWActionContinue:
+		if len(verdict.MutatedArgs) > 0 {
+			st.currentArgs = canonicalJSON(verdict.MutatedArgs)
+		}
+		st.entered = append(st.entered, step)
+		return false
+
+	case abi.MWActionDeny:
+		msg := verdict.Reason
+		if msg == "" {
+			msg = fmt.Sprintf("tool call denied by middleware %q", step.pol.EffectiveInstanceID)
+		}
+		st.resp = makeErrorToolResponse(msg)
+		st.callOrigin = abi.MWOriginDeny
+		return true
+
+	case abi.MWActionRespond:
+		st.resp = buildRespondToolResponse(verdict)
+		st.callOrigin = abi.MWOriginRespond
+		return true
+
+	case abi.MWActionRequireApproval:
+		dec, appErr := e.approval.RequestApproval(ctx, ApprovalRequest{
+			CallID:     st.callID,
+			SessionID:  st.req.SessionID,
+			InstanceID: step.pol.EffectiveInstanceID,
+			ModuleID:   st.req.ModuleID,
+			Tool:       st.req.Tool,
+			RawTool:    st.req.RawTool,
+			Reason:     verdict.Reason,
+			Approval:   verdict.Approval,
+			Meta:       meta,
+		})
+		if appErr == nil && dec.Approved {
+			if len(verdict.MutatedArgs) > 0 {
+				st.currentArgs = canonicalJSON(verdict.MutatedArgs)
+			}
+			st.entered = append(st.entered, step)
+			return false
+		}
+		st.resp, st.callOrigin = approvalFailureResponse(dec, appErr)
+		return true
+
+	default:
+		st.resp = makeErrorToolResponse(fmt.Sprintf("unexpected middleware action %q", verdict.Action))
+		st.callOrigin = abi.MWOriginMWError
+		return true
+	}
+}
+
+func (e *Engine) invokeToolOrCache(ctx context.Context, st *callExecutionState, invoker ToolInvoker) {
+	taints := st.store.Taints(st.sid)
+	meta := mergeMetaTaints(st.req.Meta, taints)
+	st.cacheKey = BuildCacheKey(CacheKeyInput{
+		ModuleID:         st.req.ModuleID,
+		RawTool:          st.req.RawTool,
+		Args:             st.currentArgs,
+		EffectiveScopes:  st.req.EffectiveScopes,
+		Meta:             meta,
+		StepFingerprints: st.fingerprints,
+	})
+
+	if cached, hit := e.cache.Get(ctx, st.cacheKey); hit {
+		st.resp = cached
+		st.callOrigin = abi.MWOriginRespond
+		return
+	}
+
+	start := time.Now()
+	resp, err := invoker(ctx, st.currentArgs)
+	st.durationMS = time.Since(start).Milliseconds()
+	st.callOrigin = abi.MWOriginTool
+	if err != nil {
+		st.resp = makeErrorToolResponse(err.Error())
+		return
+	}
+	st.resp = resp
+}
+
+func (e *Engine) runPostCallPhase(ctx context.Context, st *callExecutionState) {
+	for _, step := range slices.Backward(st.entered) {
+		if !step.mw.HasHook(abi.MWHookPostCall) {
+			continue
+		}
+
+		mwState, taints := st.store.Snapshot(st.sid, step.pol.EffectiveInstanceID)
+		meta := mergeMetaTaints(st.req.Meta, taints)
+		env := abi.MWCallEnvelope{
+			CallID:          st.callID,
+			Tool:            st.req.Tool,
+			ModuleID:        st.req.ModuleID,
+			RawTool:         st.req.RawTool,
+			EffectiveScopes: slices.Clone(st.req.EffectiveScopes),
+			Tags:            slices.Clone(st.req.Tags),
+			Args:            slices.Clone(st.currentArgs),
+			Content:         slices.Clone(st.resp.Content),
+			IsError:         st.resp.IsError,
+			Error:           st.resp.Error,
+			DurationMS:      st.durationMS,
+			CallOrigin:      st.callOrigin,
+			Meta:            meta,
+			MWState:         mwState,
+		}
+
+		verdict, err := step.mw.PostCall(ctx, env)
+		if err == nil {
+			err = validatePostCallVerdict(verdict)
+		}
+		if err == nil {
+			err = applyEffects(st.store, st.sid, step.pol.EffectiveInstanceID, verdict.Effects, st.auditTags, &st.hints)
+			if verdict.Effects != nil && verdict.Effects.Hints != nil {
+				st.hasHints = true
+			}
+		}
+		if err != nil {
+			e.handlePostCallError(ctx, st, step, err)
+			continue
+		}
+		applyPostCallVerdict(st, step, verdict)
+	}
+}
+
+func (e *Engine) handlePostCallError(ctx context.Context, st *callExecutionState, step pipelineStep, err error) {
+	e.recordAlert(ctx, st.callID, st.req.SessionID, step.pol.EffectiveInstanceID, st.req.ModuleID, st.req.Tool, st.req.RawTool, err.Error())
+	if step.pol.EffectiveFailurePolicy == policy.FailurePolicyFailOpen {
+		return
+	}
+	msg := fmt.Sprintf("post_call middleware %q failed (%s): %v", step.pol.EffectiveInstanceID, step.pol.EffectiveFailurePolicy, err)
+	st.resp = makeErrorToolResponse(msg)
+}
+
+func applyPostCallVerdict(st *callExecutionState, step pipelineStep, verdict abi.MWVerdict) {
+	switch verdict.Action {
+	case abi.MWActionContinue:
+		if verdict.MutatedContent != nil {
+			st.resp.Content = slices.Clone(verdict.MutatedContent)
+		}
+		if verdict.MutatedIsError != nil {
+			st.resp.IsError = *verdict.MutatedIsError
+		}
+		if verdict.MutatedError != nil {
+			st.resp.Error = *verdict.MutatedError
+		}
+	case abi.MWActionDeny:
+		msg := verdict.Reason
+		if msg == "" {
+			msg = fmt.Sprintf("response denied by post_call middleware %q", step.pol.EffectiveInstanceID)
+		}
+		st.resp = makeErrorToolResponse(msg)
+	case abi.MWActionRespond:
+		st.resp = buildRespondToolResponse(verdict)
+	}
+}
+
+func (e *Engine) applyFinalHintsAndAudit(ctx context.Context, st *callExecutionState) {
+	if st.hasHints && st.hints.Cacheable != nil && *st.hints.Cacheable &&
+		!st.resp.IsError && st.callOrigin == abi.MWOriginTool && st.cacheKey != "" {
+		e.cache.Set(ctx, st.cacheKey, st.resp, st.hints.TTLSeconds)
+	}
+	if st.hasHints && st.hints.SpillToWork && !st.resp.IsError {
+		spilled, err := e.spill.Spill(ctx, SpillRequest{
+			CallID:    st.callID,
+			SessionID: st.req.SessionID,
+			ModuleID:  st.req.ModuleID,
+			Tool:      st.req.Tool,
+			Response:  st.resp,
+		})
+		if err == nil {
+			st.resp = spilled
+		} else {
+			e.logger.WarnContext(ctx, "WorkspaceSpillStore failed", "call_id", st.callID, "error", err.Error())
+		}
+	}
+
+	if len(e.steps) == 0 && len(st.auditTags) == 0 && st.hints.EscalateModel == "" {
+		return
+	}
+
+	finalTaints := st.store.Taints(st.sid)
+	e.audit.Record(ctx, AuditEvent{
+		EventType:     "tool_call",
+		CallID:        st.callID,
+		SessionID:     st.req.SessionID,
+		ModuleID:      st.req.ModuleID,
+		Tool:          st.req.Tool,
+		RawTool:       st.req.RawTool,
+		CallOrigin:    st.callOrigin,
+		DurationMS:    st.durationMS,
+		IsError:       st.resp.IsError,
+		Error:         st.resp.Error,
+		TenantID:      st.req.Meta.TenantID,
+		Subject:       st.req.Meta.Subject,
+		ModelTier:     st.req.Meta.ModelTier,
+		Taints:        mergeMetaTaints(st.req.Meta, finalTaints).Taints,
+		EscalateModel: st.hints.EscalateModel,
+		Tags:          st.auditTags,
+	})
+}
+
+func (e *Engine) recordAlert(ctx context.Context, callID, sessionID, instanceID, moduleID, tool, rawTool, errMsg string) {
+	e.audit.Record(ctx, AuditEvent{
+		EventType:  "middleware_alert",
+		CallID:     callID,
+		SessionID:  sessionID,
+		InstanceID: instanceID,
+		ModuleID:   moduleID,
+		Tool:       tool,
+		RawTool:    rawTool,
+		IsError:    true,
+		Error:      errMsg,
+	})
+}
+
+func (e *Engine) sessionStore(sessionID string) (*StateStore, string) {
+	if sessionID == "" {
+		return NewStateStore(e.stateCfg), "__ephemeral__"
+	}
+	return e.store, sessionID
+}
+
+func validatePreCallVerdict(v abi.MWVerdict) error {
+	switch v.Action {
+	case abi.MWActionContinue, abi.MWActionDeny, abi.MWActionRequireApproval, abi.MWActionRespond:
+	default:
+		return fmt.Errorf("invalid pre_call verdict action %q", v.Action)
+	}
+	if len(v.MutatedArgs) > 0 && !isValidJSONObject(v.MutatedArgs) {
+		return errors.New("mutated_args must be a valid JSON object")
+	}
+	return validateEffects(v.Effects)
+}
+
+func validatePostCallVerdict(v abi.MWVerdict) error {
+	switch v.Action {
+	case abi.MWActionContinue, abi.MWActionDeny, abi.MWActionRespond:
+	case abi.MWActionRequireApproval:
+		return errors.New("require_approval is forbidden in post_call")
+	default:
+		return fmt.Errorf("invalid post_call verdict action %q", v.Action)
+	}
+	return validateEffects(v.Effects)
+}
+
+func validateEffects(eff *abi.MWEffects) error {
+	if eff == nil {
+		return nil
+	}
+	if len(eff.Audit) > maxAuditKeys {
+		return fmt.Errorf("effects.audit exceeds max %d keys", maxAuditKeys)
+	}
+	for k, v := range eff.Audit {
+		if len(v) > maxAuditValueSize {
+			return fmt.Errorf("effects.audit value for key %q exceeds %d bytes", k, maxAuditValueSize)
+		}
+	}
+	return nil
+}
+
+func applyEffects(
+	store *StateStore,
+	sessionID, instanceID string,
+	eff *abi.MWEffects,
+	auditDst map[string]string,
+	hintsDst *abi.MWHints,
+) error {
+	if eff == nil {
+		return nil
+	}
+	if err := validateEffects(eff); err != nil {
+		return err
+	}
+	if len(eff.StatePatch) > 0 {
+		if err := store.ApplyPatch(sessionID, instanceID, eff.StatePatch); err != nil {
+			return err
+		}
+	}
+	if len(eff.AddTaints) > 0 {
+		if _, err := store.AddTaints(sessionID, eff.AddTaints); err != nil {
+			return err
+		}
+	}
+	if auditDst != nil && len(eff.Audit) > 0 {
+		maps.Copy(auditDst, eff.Audit)
+	}
+	if hintsDst != nil && eff.Hints != nil {
+		mergeHints(hintsDst, eff.Hints)
+	}
+	return nil
+}
+
+func mergeHints(dst, src *abi.MWHints) {
+	if src.Cacheable != nil {
+		v := *src.Cacheable
+		dst.Cacheable = &v
+	}
+	if src.TTLSeconds > 0 {
+		dst.TTLSeconds = src.TTLSeconds
+	}
+	if src.SpillToWork {
+		dst.SpillToWork = true
+	}
+	if src.EscalateModel != "" {
+		dst.EscalateModel = src.EscalateModel
+	}
+}
+
+func mergeMetaTaints(meta abi.MWCallMeta, storeTaints []string) abi.MWCallMeta {
+	if len(storeTaints) == 0 && len(meta.Taints) == 0 {
+		return meta
+	}
+	seen := make(map[string]struct{}, len(meta.Taints)+len(storeTaints))
+	merged := make([]string, 0, len(meta.Taints)+len(storeTaints))
+	for _, t := range meta.Taints {
+		if t == "" {
+			continue
+		}
+		if _, ok := seen[t]; !ok {
+			seen[t] = struct{}{}
+			merged = append(merged, t)
+		}
+	}
+	for _, t := range storeTaints {
+		if t == "" {
+			continue
+		}
+		if _, ok := seen[t]; !ok {
+			seen[t] = struct{}{}
+			merged = append(merged, t)
+		}
+	}
+	slices.Sort(merged)
+	meta.Taints = merged
+	return meta
+}
+
+func approvalFailureResponse(dec ApprovalDecision, err error) (abi.CallToolResponse, string) {
+	if err != nil {
+		return makeErrorToolResponse("approval handler error: " + err.Error()), abi.MWOriginApprovalRejected
+	}
+	msg := dec.Message
+	if msg == "" {
+		msg = "APPROVAL_REQUIRED: tool execution requires human approval"
+	}
+	origin := abi.MWOriginApprovalRejected
+	if dec.Code == "APPROVAL_REQUIRED" || strings.HasPrefix(msg, "APPROVAL_REQUIRED") {
+		origin = abi.MWOriginApprovalRequired
+	}
+	return makeErrorToolResponse(msg), origin
+}
+
+func buildRespondToolResponse(v abi.MWVerdict) abi.CallToolResponse {
+	isErr := false
+	if v.MutatedIsError != nil {
+		isErr = *v.MutatedIsError
+	}
+	errMsg := ""
+	if v.MutatedError != nil {
+		errMsg = *v.MutatedError
+	}
+	content := slices.Clone(v.MutatedContent)
+	if len(content) == 0 && errMsg != "" {
+		content = []abi.ContentBlock{{Type: "text", Text: errMsg}}
+	}
+	return abi.CallToolResponse{
+		Content: content,
+		IsError: isErr,
+		Error:   errMsg,
+	}
+}
+
+func makeErrorToolResponse(msg string) abi.CallToolResponse {
+	return abi.CallToolResponse{
+		Content: []abi.ContentBlock{{Type: "text", Text: msg}},
+		IsError: true,
+		Error:   msg,
+	}
+}
+
+func isValidJSONObject(raw json.RawMessage) bool {
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) == 0 || trimmed[0] != '{' {
+		return false
+	}
+	var obj map[string]any
+	return json.Unmarshal(trimmed, &obj) == nil && obj != nil
+}

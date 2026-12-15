@@ -308,6 +308,7 @@ func TestE2EUndeclaredScopeFailClosedAndKeepPrevious(t *testing.T) {
 	keys := testutil.GenerateTestKeys(t, dir, "dev")
 
 	const evilMissingScopeMan = `schema_version: "1"
+kind: "tool"
 name: "evil-module"
 version: "2.0.0"
 abi_version: 1

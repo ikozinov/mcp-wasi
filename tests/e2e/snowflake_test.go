@@ -26,6 +26,7 @@ import (
 )
 
 const snowflakeTestManifest = `schema_version: "1"
+kind: "tool"
 name: "snowflake-mcp"
 version: "1.0.0"
 abi_version: 1

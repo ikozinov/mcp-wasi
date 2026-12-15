@@ -94,17 +94,19 @@ linters:
           list-mode: lax
           files:
             - "!**/sdk/guest/**"
+            - "!**/sdk/middleware/**"
           deny:
             - pkg: "unsafe"
-              desc: "unsafe is only allowed in sdk/guest"
+              desc: "unsafe is only allowed in sdk/guest and sdk/middleware"
         wazero-isolated:
           list-mode: lax
           files:
             - "!**/internal/runtime/**"
             - "!**/internal/wasmlint/**"
+            - "!**/internal/middleware/**"
           deny:
             - pkg: "github.com/tetratelabs/wazero"
-              desc: "wazero is restricted to internal/runtime and internal/wasmlint"
+              desc: "wazero is restricted to internal/runtime, internal/wasmlint, and internal/middleware"
         mcpgo-isolated:
           list-mode: lax
           files:

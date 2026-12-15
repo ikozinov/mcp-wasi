@@ -1,0 +1,10 @@
+go 1.27
+
+use (
+	.
+	./examples/confl-mcp
+	./examples/gitlab-mcp
+	./examples/hello
+	./examples/jira-mcp
+	./examples/snowflake-mcp
+)

@@ -118,7 +118,11 @@ tasks:
   lint-wasm:
     desc: Lint WASI guest Go code and validate compiled .wasm binaries if present
     cmds:
-      - GOOS=wasip1 GOARCH=wasm {{.BIN_DIR}}/golangci-lint run --config .golangci-wasm.yml ./sdk/guest/... ./examples/...
+      - GOOS=wasip1 GOARCH=wasm {{.BIN_DIR}}/golangci-lint run --config .golangci-wasm.yml ./sdk/guest/...
+      - |
+        for mod in examples/hello examples/confl-mcp examples/jira-mcp examples/snowflake-mcp examples/gitlab-mcp; do
+          (cd "$mod" && GOOS=wasip1 GOARCH=wasm {{.BIN_DIR}}/golangci-lint run --config {{.ROOT_DIR}}/.golangci-wasm.yml ./...) || exit 1
+        done
       - |
         if command -v wasm-tools >/dev/null 2>&1; then
           for f in {{.FIXTURE_DIR}}/*.wasm {{.DIST_DIR}}/*.wasm; do
@@ -132,9 +136,13 @@ tasks:
         fi
 
   vulncheck:
-    desc: Run govulncheck across the module
+    desc: Run govulncheck across all workspace modules
     cmds:
       - '{{.BIN_DIR}}/govulncheck ./...'
+      - |
+        for mod in examples/hello examples/confl-mcp examples/jira-mcp examples/snowflake-mcp examples/gitlab-mcp; do
+          {{.BIN_DIR}}/govulncheck -C "$mod" ./... || exit 1
+        done
 
   lint:
     desc: Run all static, architectural, WASI, and vulnerability checks
@@ -154,7 +162,7 @@ tasks:
       - build-snowflake
       - build-gitlab
     cmds:
-      - go test -race ./...
+      - go test -race ./... ./examples/hello/... ./examples/confl-mcp/... ./examples/jira-mcp/... ./examples/snowflake-mcp/... ./examples/gitlab-mcp/...
 
   check:
     desc: Full quality gate (lint + test -race)

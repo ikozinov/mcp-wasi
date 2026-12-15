@@ -4,6 +4,7 @@ allow:
 
 exclude:
   - internal/testutil/testdata
+  - examples
 
 vendors:
   wazero:
@@ -16,16 +17,6 @@ vendors:
       - github.com/mark3labs/mcp-go/**
   yaml:
     in: gopkg.in/yaml.v3
-  guest-vendors:
-    in:
-      - github.com/JohannesKaufmann/html-to-markdown/v2
-      - github.com/JohannesKaufmann/html-to-markdown/v2/**
-      - github.com/pmezard/go-difflib/**
-      - github.com/yuin/goldmark
-      - github.com/yuin/goldmark/**
-      - github.com/andygrunwald/go-jira
-      - github.com/google/uuid
-      - gitlab.com/gitlab-org/api/client-go
   oras:
     in:
       - oras.land/oras-go/v2
@@ -64,8 +55,6 @@ components:
     in: sdk/guest
   wasmhttp:
     in: sdk/guest/wasmhttp
-  examples:
-    in: examples/**
   e2e:
     in: tests/e2e
 
@@ -177,12 +166,6 @@ deps:
     mayDependOn:
       - guest
       - abi
-  examples:
-    mayDependOn:
-      - guest
-      - wasmhttp
-    canUse:
-      - guest-vendors
   e2e:
     mayDependOn:
       - bundle

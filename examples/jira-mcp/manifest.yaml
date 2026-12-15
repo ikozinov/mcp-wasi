@@ -1,0 +1,23 @@
+schema_version: "1"
+name: "jira-mcp"
+version: "1.0.0"
+abi_version: 1
+wasm_sha256: ""
+built_at: ""
+
+capabilities:
+  http:
+    domains:
+      - "*.atlassian.net"
+      - "api.media.atlassian.com"
+    auth_profiles:
+      - "jira"
+  config:
+    required:
+      - "JIRA_HOST"
+    optional:
+      - "JIRA_ATTACHMENT_MAX_MB"
+  secrets:
+    expose_to_guest: []
+  resources:
+    recommended_memory_mb: 256

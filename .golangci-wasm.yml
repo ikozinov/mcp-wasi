@@ -1,0 +1,130 @@
+version: "2"
+
+run:
+  timeout: 5m
+
+formatters:
+  enable:
+    - gofumpt
+    - goimports
+  settings:
+    goimports:
+      local-prefixes:
+        - github.com/ikozinov/mcp-wasi
+
+linters:
+  enable:
+    - modernize
+    - intrange
+    - copyloopvar
+    - perfsprint
+    - exptostd
+    - gosec
+    - govet
+    - staticcheck
+    - errorlint
+    - errcheck
+    - nilerr
+    - nilnil
+    - bodyclose
+    - noctx
+    - contextcheck
+    - exhaustive
+    - revive
+    - gocritic
+    - unconvert
+    - unparam
+    - unused
+    - misspell
+    - gocognit
+    - nestif
+    - thelper
+    - forbidigo
+    - depguard
+  settings:
+    govet:
+      enable:
+        - shadow
+    staticcheck:
+      checks:
+        - all
+    gocognit:
+      min-complexity: 20
+    nestif:
+      min-complexity: 4
+    revive:
+      rules:
+        - name: var-naming
+        - name: exported
+          disabled: true
+    forbidigo:
+      analyze-types: true
+      forbid:
+        - pattern: '^http\.(Get|Post|PostForm|Head|DefaultClient|DefaultTransport)$'
+          msg: "Use wasmhttp.NewClient() instead of net/http default client/helpers."
+        - pattern: '^os\.(Getenv|LookupEnv|Environ|UserHomeDir)$'
+          msg: "Use guest.ConfigGet or OnInit config instead of os.Getenv/UserHomeDir."
+        - pattern: '^log\.(Print|Fatal|Panic).*'
+          msg: "Use guest.Log instead of standard log package."
+    depguard:
+      rules:
+        wasm-forbidden:
+          list-mode: lax
+          files:
+            - "$all"
+          deny:
+            - pkg: "os/exec"
+              desc: "os/exec is forbidden in WASI guest modules"
+            - pkg: "syscall"
+              desc: "syscall is forbidden in WASI guest modules"
+            - pkg: "plugin"
+              desc: "plugin is forbidden"
+            - pkg: "github.com/joho/godotenv"
+              desc: "godotenv is forbidden"
+            - pkg: "github.com/mark3labs/mcp-go"
+              desc: "mark3labs/mcp-go is forbidden inside Wasm guest modules"
+            - pkg: "github.com/tetratelabs/wazero"
+              desc: "wazero is forbidden inside Wasm guest modules"
+            - pkg: "github.com/ikozinov/mcp-wasi/internal/bundle"
+              desc: "guests must not import internal host packages"
+            - pkg: "github.com/ikozinov/mcp-wasi/internal/policy"
+              desc: "guests must not import internal host packages"
+            - pkg: "github.com/ikozinov/mcp-wasi/internal/provider"
+              desc: "guests must not import internal host packages"
+            - pkg: "github.com/ikozinov/mcp-wasi/internal/dlp"
+              desc: "guests must not import internal host packages"
+            - pkg: "github.com/ikozinov/mcp-wasi/internal/httpbridge"
+              desc: "guests must not import internal host packages"
+            - pkg: "github.com/ikozinov/mcp-wasi/internal/runtime"
+              desc: "guests must not import internal host packages"
+            - pkg: "github.com/ikozinov/mcp-wasi/internal/updater"
+              desc: "guests must not import internal host packages"
+            - pkg: "github.com/ikozinov/mcp-wasi/internal/mcphost"
+              desc: "guests must not import internal host packages"
+            - pkg: "github.com/ikozinov/mcp-wasi/internal/wasmlint"
+              desc: "guests must not import internal host packages"
+        unsafe-only-sdk-guest:
+          list-mode: lax
+          files:
+            - "!**/sdk/guest/**"
+          deny:
+            - pkg: "unsafe"
+              desc: "unsafe is only allowed in sdk/guest"
+        examples-no-abi:
+          list-mode: lax
+          files:
+            - "**/examples/**"
+          deny:
+            - pkg: "github.com/ikozinov/mcp-wasi/internal/abi"
+              desc: "examples should use sdk/guest rather than internal/abi directly"
+  exclusions:
+    rules:
+      - path: 'sdk/guest/'
+        linters:
+          - forbidigo
+      - path: '_test\.go$'
+        linters:
+          - forbidigo
+          - gocognit
+          - gosec
+          - errcheck

@@ -1,0 +1,28 @@
+schema_version: "1"
+name: "snowflake-mcp"
+version: "1.0.0"
+abi_version: 1
+wasm_sha256: ""
+built_at: ""
+
+capabilities:
+  http:
+    domains:
+      - "*.snowflakecomputing.com"
+    auth_profiles:
+      - "snowflake"
+  config:
+    required:
+      - "SNOWFLAKE_ACCOUNT"
+    optional:
+      - "SNOWFLAKE_WAREHOUSE"
+      - "SNOWFLAKE_DATABASE"
+      - "SNOWFLAKE_SCHEMA"
+      - "SNOWFLAKE_ROLE"
+      - "SNOWFLAKE_READ_ONLY"
+      - "SNOWFLAKE_TIMEOUT_SEC"
+      - "SNOWFLAKE_MAX_ROWS"
+  secrets:
+    expose_to_guest: []
+  resources:
+    recommended_memory_mb: 128

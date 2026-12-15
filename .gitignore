@@ -1,0 +1,10 @@
+# Local tooling & build artifacts
+.bin/
+bin/
+dist/
+/keys/
+*.key
+*.mcpw
+*.wasm
+.DS_Store
+coverage.out

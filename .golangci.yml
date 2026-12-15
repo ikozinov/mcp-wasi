@@ -1,0 +1,154 @@
+version: "2"
+
+run:
+  timeout: 5m
+
+formatters:
+  enable:
+    - gofumpt
+    - goimports
+  settings:
+    goimports:
+      local-prefixes:
+        - github.com/ikozinov/mcp-wasi
+
+linters:
+  enable:
+    - modernize
+    - intrange
+    - copyloopvar
+    - perfsprint
+    - exptostd
+    - gosec
+    - govet
+    - staticcheck
+    - errorlint
+    - errcheck
+    - nilerr
+    - nilnil
+    - bodyclose
+    - noctx
+    - contextcheck
+    - exhaustive
+    - sloglint
+    - revive
+    - gocritic
+    - unconvert
+    - unparam
+    - unused
+    - misspell
+    - gocognit
+    - nestif
+    - thelper
+    - forbidigo
+    - depguard
+  settings:
+    govet:
+      enable:
+        - shadow
+    staticcheck:
+      checks:
+        - all
+    gocognit:
+      min-complexity: 20
+    nestif:
+      min-complexity: 4
+    sloglint:
+      kv-only: true
+      context: all
+    revive:
+      rules:
+        - name: var-naming
+        - name: exported
+          disabled: true
+    forbidigo:
+      analyze-types: true
+      forbid:
+        - pattern: 'fmt\.Print.*'
+          msg: "Do not print to stdout; use injected *slog.Logger writing to stderr."
+        - pattern: '^print$|^println$'
+          msg: "Do not use builtin print/println."
+        - pattern: 'log\.(Print|Fatal|Panic).*'
+          msg: "Use injected *slog.Logger instead of standard log package."
+        - pattern: 'os\.(Getenv|LookupEnv|Environ)'
+          msg: "Read configuration/secrets through internal/provider instead of os.Getenv."
+    depguard:
+      rules:
+        global-forbidden:
+          list-mode: lax
+          files:
+            - "$all"
+          deny:
+            - pkg: "plugin"
+              desc: "plugin package is forbidden"
+            - pkg: "github.com/joho/godotenv"
+              desc: "godotenv is forbidden; use ChainProvider"
+        no-exec-outside-e2e:
+          list-mode: lax
+          files:
+            - "!**/tests/e2e/**"
+          deny:
+            - pkg: "os/exec"
+              desc: "os/exec is only allowed in tests/e2e"
+        unsafe-only-guest:
+          list-mode: lax
+          files:
+            - "!**/sdk/guest/**"
+          deny:
+            - pkg: "unsafe"
+              desc: "unsafe is only allowed in sdk/guest"
+        wazero-isolated:
+          list-mode: lax
+          files:
+            - "!**/internal/runtime/**"
+            - "!**/internal/wasmlint/**"
+          deny:
+            - pkg: "github.com/tetratelabs/wazero"
+              desc: "wazero is restricted to internal/runtime and internal/wasmlint"
+        mcpgo-isolated:
+          list-mode: lax
+          files:
+            - "!**/internal/mcphost/**"
+            - "!**/tests/e2e/**"
+          deny:
+            - pkg: "github.com/mark3labs/mcp-go"
+              desc: "mark3labs/mcp-go is restricted to internal/mcphost and tests/e2e"
+        oras-isolated:
+          list-mode: lax
+          files:
+            - "!**/internal/oci/**"
+          deny:
+            - pkg: "oras.land/oras-go/v2"
+              desc: "oras-go is restricted to internal/oci"
+            - pkg: "github.com/opencontainers/image-spec"
+              desc: "opencontainers/image-spec is restricted to internal/oci"
+            - pkg: "github.com/opencontainers/go-digest"
+              desc: "opencontainers/go-digest is restricted to internal/oci"
+        testutil-only-tests:
+          list-mode: lax
+          files:
+            - "!**/*_test.go"
+            - "!**/tests/e2e/**"
+            - "!**/internal/testutil/**"
+          deny:
+            - pkg: "github.com/ikozinov/mcp-wasi/internal/testutil"
+              desc: "internal/testutil may only be imported by tests"
+  exclusions:
+    rules:
+      - path: 'cmd/'
+        linters:
+          - forbidigo
+      - path: '_test\.go$'
+        linters:
+          - forbidigo
+          - gocognit
+          - gosec
+          - errcheck
+      - path: 'internal/provider/'
+        text: 'os\.(Getenv|LookupEnv|Environ)'
+        linters:
+          - forbidigo
+      - path: 'internal/testutil/'
+        linters:
+          - forbidigo
+          - gosec

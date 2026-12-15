@@ -1,0 +1,193 @@
+version: 3
+allow:
+  depOnAnyVendor: false
+
+exclude:
+  - internal/testutil/testdata
+
+vendors:
+  wazero:
+    in:
+      - github.com/tetratelabs/wazero
+      - github.com/tetratelabs/wazero/**
+  mcp-go:
+    in:
+      - github.com/mark3labs/mcp-go
+      - github.com/mark3labs/mcp-go/**
+  yaml:
+    in: gopkg.in/yaml.v3
+  guest-vendors:
+    in:
+      - github.com/JohannesKaufmann/html-to-markdown/v2
+      - github.com/JohannesKaufmann/html-to-markdown/v2/**
+      - github.com/pmezard/go-difflib/**
+      - github.com/yuin/goldmark
+      - github.com/yuin/goldmark/**
+      - github.com/andygrunwald/go-jira
+      - github.com/google/uuid
+      - gitlab.com/gitlab-org/api/client-go
+  oras:
+    in:
+      - oras.land/oras-go/v2
+      - oras.land/oras-go/v2/**
+      - github.com/opencontainers/image-spec/**
+      - github.com/opencontainers/go-digest
+
+components:
+  cmd:
+    in: cmd/**
+  mcphost:
+    in: internal/mcphost
+  updater:
+    in: internal/updater
+  runtime:
+    in: internal/runtime
+  httpbridge:
+    in: internal/httpbridge
+  wasmlint:
+    in: internal/wasmlint
+  bundle:
+    in: internal/bundle
+  oci:
+    in: internal/oci
+  policy:
+    in: internal/policy
+  provider:
+    in: internal/provider
+  dlp:
+    in: internal/dlp
+  abi:
+    in: internal/abi
+  testutil:
+    in: internal/testutil
+  guest:
+    in: sdk/guest
+  wasmhttp:
+    in: sdk/guest/wasmhttp
+  examples:
+    in: examples/**
+  e2e:
+    in: tests/e2e
+
+deps:
+  cmd:
+    mayDependOn:
+      - mcphost
+      - updater
+      - runtime
+      - httpbridge
+      - wasmlint
+      - bundle
+      - oci
+      - policy
+      - provider
+      - dlp
+      - abi
+      - testutil
+  oci:
+    mayDependOn:
+      - oci
+      - bundle
+      - wasmlint
+      - abi
+      - testutil
+    canUse:
+      - oras
+  mcphost:
+    mayDependOn:
+      - mcphost
+      - updater
+      - bundle
+      - policy
+      - provider
+      - dlp
+      - abi
+      - testutil
+    canUse:
+      - mcp-go
+  updater:
+    mayDependOn:
+      - updater
+      - runtime
+      - httpbridge
+      - wasmlint
+      - bundle
+      - policy
+      - provider
+      - dlp
+      - abi
+      - testutil
+  runtime:
+    mayDependOn:
+      - runtime
+      - httpbridge
+      - policy
+      - provider
+      - dlp
+      - abi
+      - testutil
+    canUse:
+      - wazero
+  httpbridge:
+    mayDependOn:
+      - httpbridge
+      - policy
+      - provider
+      - dlp
+      - abi
+      - testutil
+  wasmlint:
+    mayDependOn:
+      - wasmlint
+      - abi
+    canUse:
+      - wazero
+  bundle:
+    mayDependOn:
+      - bundle
+      - abi
+    canUse:
+      - yaml
+  policy:
+    mayDependOn:
+      - policy
+      - bundle
+      - abi
+    canUse:
+      - yaml
+  provider:
+    mayDependOn:
+      - provider
+      - policy
+      - testutil
+  dlp:
+    mayDependOn:
+      - dlp
+      - abi
+  testutil:
+    mayDependOn:
+      - testutil
+      - bundle
+      - provider
+      - abi
+  guest:
+    mayDependOn:
+      - abi
+  wasmhttp:
+    mayDependOn:
+      - guest
+      - abi
+  examples:
+    mayDependOn:
+      - guest
+      - wasmhttp
+    canUse:
+      - guest-vendors
+  e2e:
+    mayDependOn:
+      - bundle
+      - policy
+      - testutil
+    canUse:
+      - mcp-go
+      - yaml

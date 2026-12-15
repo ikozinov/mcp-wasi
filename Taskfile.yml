@@ -1,0 +1,213 @@
+version: '3'
+
+vars:
+  BIN_DIR: '{{.ROOT_DIR}}/.bin'
+  DIST_DIR: '{{.ROOT_DIR}}/dist'
+  FIXTURE_DIR: '{{.ROOT_DIR}}/dist/fixtures'
+  KEYS_DIR: '{{.ROOT_DIR}}/keys'
+  HOST_BIN: '{{.ROOT_DIR}}/bin/mcp-wasi'
+  POLICY_FILE: '{{.ROOT_DIR}}/configs/policy.example.yaml'
+
+tasks:
+  install-tools:
+    desc: Install golangci-lint v2, go-arch-lint, and govulncheck into .bin/
+    cmds:
+      - mkdir -p {{.BIN_DIR}}
+      - GOBIN={{.BIN_DIR}} go install github.com/golangci/golangci-lint/v2/cmd/golangci-lint@latest
+      - GOBIN={{.BIN_DIR}} go install github.com/fe3dback/go-arch-lint@latest
+      - GOBIN={{.BIN_DIR}} go install golang.org/x/vuln/cmd/govulncheck@latest
+      - '{{.BIN_DIR}}/golangci-lint version'
+
+  keygen:
+    desc: Generate local-dev Ed25519 keypair in keys/ if not already present
+    status:
+      - test -f {{.KEYS_DIR}}/local-dev.key
+      - test -f {{.KEYS_DIR}}/local-dev.pub
+    deps:
+      - build-host
+    cmds:
+      - '{{.HOST_BIN}} keygen --out-dir {{.KEYS_DIR}} --key-id local-dev'
+
+  build-host:
+    desc: Build the mcp-wasi host binary
+    cmds:
+      - mkdir -p {{.ROOT_DIR}}/bin
+      - go build -o {{.HOST_BIN}} ./cmd/mcp-wasi
+
+  build-fixtures:
+    desc: Build Wasm test fixtures (hello.wasm, hello-v2.wasm, evil-module.wasm)
+    cmds:
+      - mkdir -p {{.FIXTURE_DIR}}
+      - GOOS=wasip1 GOARCH=wasm go build -buildmode=c-shared -o {{.FIXTURE_DIR}}/hello.wasm ./examples/hello
+      - GOOS=wasip1 GOARCH=wasm go build -buildmode=c-shared -o {{.FIXTURE_DIR}}/hello-v2.wasm ./internal/testutil/testdata/hello-v2
+      - GOOS=wasip1 GOARCH=wasm go build -buildmode=c-shared -o {{.FIXTURE_DIR}}/evil-module.wasm ./internal/testutil/testdata/evil-module
+
+  build-hello:
+    desc: Build examples/hello WASI module
+    cmds:
+      - mkdir -p {{.DIST_DIR}}
+      - GOOS=wasip1 GOARCH=wasm go build -buildmode=c-shared -o {{.DIST_DIR}}/hello.wasm ./examples/hello
+
+  build-confl:
+    desc: Build examples/confl-mcp WASI module
+    cmds:
+      - mkdir -p {{.DIST_DIR}}
+      - GOOS=wasip1 GOARCH=wasm go build -buildmode=c-shared -o {{.DIST_DIR}}/confl-mcp.wasm ./examples/confl-mcp
+
+  build-jira:
+    desc: Build examples/jira-mcp WASI module
+    cmds:
+      - mkdir -p {{.DIST_DIR}}
+      - GOOS=wasip1 GOARCH=wasm go build -buildmode=c-shared -o {{.DIST_DIR}}/jira-mcp.wasm ./examples/jira-mcp
+
+  build-snowflake:
+    desc: Build examples/snowflake-mcp WASI module
+    cmds:
+      - mkdir -p {{.DIST_DIR}}
+      - GOOS=wasip1 GOARCH=wasm go build -buildmode=c-shared -o {{.DIST_DIR}}/snowflake-mcp.wasm ./examples/snowflake-mcp
+
+  build-gitlab:
+    desc: Build examples/gitlab-mcp WASI module
+    cmds:
+      - mkdir -p {{.DIST_DIR}}
+      - GOOS=wasip1 GOARCH=wasm go build -buildmode=c-shared -ldflags="-s -w" -o {{.DIST_DIR}}/gitlab-mcp.wasm ./examples/gitlab-mcp
+
+  pack-all:
+    desc: Sign and pack hello.mcpw, confl-mcp.mcpw, jira-mcp.mcpw, snowflake-mcp.mcpw, and gitlab-mcp.mcpw into dist/
+    deps:
+      - keygen
+      - build-host
+      - build-hello
+      - build-confl
+      - build-jira
+      - build-snowflake
+      - build-gitlab
+    cmds:
+      - '{{.HOST_BIN}} pack --wasm {{.DIST_DIR}}/hello.wasm --manifest ./examples/hello/manifest.yaml --key {{.KEYS_DIR}}/local-dev.key --key-id local-dev --out {{.DIST_DIR}}/hello.mcpw'
+      - '{{.HOST_BIN}} pack --wasm {{.DIST_DIR}}/confl-mcp.wasm --manifest ./examples/confl-mcp/manifest.yaml --key {{.KEYS_DIR}}/local-dev.key --key-id local-dev --out {{.DIST_DIR}}/confl-mcp.mcpw'
+      - '{{.HOST_BIN}} pack --wasm {{.DIST_DIR}}/jira-mcp.wasm --manifest ./examples/jira-mcp/manifest.yaml --key {{.KEYS_DIR}}/local-dev.key --key-id local-dev --out {{.DIST_DIR}}/jira-mcp.mcpw'
+      - '{{.HOST_BIN}} pack --wasm {{.DIST_DIR}}/snowflake-mcp.wasm --manifest ./examples/snowflake-mcp/manifest.yaml --key {{.KEYS_DIR}}/local-dev.key --key-id local-dev --out {{.DIST_DIR}}/snowflake-mcp.mcpw'
+      - '{{.HOST_BIN}} pack --wasm {{.DIST_DIR}}/gitlab-mcp.wasm --manifest ./examples/gitlab-mcp/manifest.yaml --key {{.KEYS_DIR}}/local-dev.key --key-id local-dev --out {{.DIST_DIR}}/gitlab-mcp.mcpw'
+
+  build:
+    desc: Build host binary, Wasm modules, and signed .mcpw bundles
+    deps:
+      - pack-all
+
+  verify-all:
+    desc: Offline-verify all signed .mcpw bundles against policy.example.yaml
+    deps:
+      - pack-all
+    cmds:
+      - '{{.HOST_BIN}} verify --bundle {{.DIST_DIR}}/hello.mcpw --policy {{.POLICY_FILE}} --module hello'
+      - '{{.HOST_BIN}} verify --bundle {{.DIST_DIR}}/confl-mcp.mcpw --policy {{.POLICY_FILE}} --module confluence'
+      - '{{.HOST_BIN}} verify --bundle {{.DIST_DIR}}/jira-mcp.mcpw --policy {{.POLICY_FILE}} --module jira'
+      - '{{.HOST_BIN}} verify --bundle {{.DIST_DIR}}/snowflake-mcp.mcpw --policy {{.POLICY_FILE}} --module snowflake'
+      - '{{.HOST_BIN}} verify --bundle {{.DIST_DIR}}/gitlab-mcp.mcpw --policy {{.POLICY_FILE}} --module gitlab'
+
+  lint-go:
+    desc: Run golangci-lint v2 on host packages
+    cmds:
+      - '{{.BIN_DIR}}/golangci-lint run ./...'
+
+  lint-arch:
+    desc: Verify layered architecture with go-arch-lint
+    cmds:
+      - '{{.BIN_DIR}}/go-arch-lint check'
+
+  lint-wasm:
+    desc: Lint WASI guest Go code and validate compiled .wasm binaries if present
+    cmds:
+      - GOOS=wasip1 GOARCH=wasm {{.BIN_DIR}}/golangci-lint run --config .golangci-wasm.yml ./sdk/guest/... ./examples/...
+      - |
+        if command -v wasm-tools >/dev/null 2>&1; then
+          for f in {{.FIXTURE_DIR}}/*.wasm {{.DIST_DIR}}/*.wasm; do
+            if [ -f "$f" ]; then
+              echo "wasm-tools validate $f"
+              wasm-tools validate "$f"
+            fi
+          done
+        else
+          echo "Note: wasm-tools not installed (optional: brew install wasm-tools)"
+        fi
+
+  vulncheck:
+    desc: Run govulncheck across the module
+    cmds:
+      - '{{.BIN_DIR}}/govulncheck ./...'
+
+  lint:
+    desc: Run all static, architectural, WASI, and vulnerability checks
+    cmds:
+      - task: lint-go
+      - task: lint-arch
+      - task: lint-wasm
+      - task: vulncheck
+
+  test:
+    desc: Run all tests with race detector
+    deps:
+      - build-host
+      - build-fixtures
+      - build-confl
+      - build-jira
+      - build-snowflake
+      - build-gitlab
+    cmds:
+      - go test -race ./...
+
+  check:
+    desc: Full quality gate (lint + test -race)
+    cmds:
+      - task: lint
+      - task: test
+
+  serve:
+    desc: Run multi-module MCP Gateway on 127.0.0.1:8080/mcp
+    deps:
+      - pack-all
+    cmds:
+      - '{{.HOST_BIN}} serve --policy {{.POLICY_FILE}} --transport http --addr 127.0.0.1:8080 --endpoint /mcp'
+
+  run-confl:
+    desc: Run confl-mcp as single-module stdio MCP server
+    deps:
+      - pack-all
+    cmds:
+      - '{{.HOST_BIN}} run --policy {{.POLICY_FILE}} --module confluence'
+
+  run-jira:
+    desc: Run jira-mcp as single-module stdio MCP server
+    deps:
+      - pack-all
+    cmds:
+      - '{{.HOST_BIN}} run --policy {{.POLICY_FILE}} --module jira'
+
+  run-snowflake:
+    desc: Run snowflake-mcp as single-module stdio MCP server
+    deps:
+      - pack-all
+    cmds:
+      - '{{.HOST_BIN}} run --policy {{.POLICY_FILE}} --module snowflake'
+
+  run-gitlab:
+    desc: Run gitlab-mcp as single-module stdio MCP server
+    deps:
+      - pack-all
+    cmds:
+      - '{{.HOST_BIN}} run --policy {{.POLICY_FILE}} --module gitlab'
+
+  push-all:
+    desc: Push all signed .mcpw bundles to OCI_NAMESPACE (default ghcr.io/ikozinov/mcp-wasi)
+    vars:
+      OCI_NAMESPACE: '{{.OCI_NAMESPACE | default "ghcr.io/ikozinov/mcp-wasi"}}'
+      OCI_TAG: '{{.OCI_TAG | default "1.0.0"}}'
+      OCI_SOURCE: '{{.OCI_SOURCE | default "https://github.com/ikozinov/mcp-wasi"}}'
+    deps:
+      - verify-all
+    cmds:
+      - '{{.HOST_BIN}} push --bundle {{.DIST_DIR}}/hello.mcpw --ref oci://{{.OCI_NAMESPACE}}/hello:{{.OCI_TAG}} --policy {{.POLICY_FILE}} --module hello --source {{.OCI_SOURCE}}'
+      - '{{.HOST_BIN}} push --bundle {{.DIST_DIR}}/confl-mcp.mcpw --ref oci://{{.OCI_NAMESPACE}}/confl-mcp:{{.OCI_TAG}} --policy {{.POLICY_FILE}} --module confluence --source {{.OCI_SOURCE}}'
+      - '{{.HOST_BIN}} push --bundle {{.DIST_DIR}}/jira-mcp.mcpw --ref oci://{{.OCI_NAMESPACE}}/jira-mcp:{{.OCI_TAG}} --policy {{.POLICY_FILE}} --module jira --source {{.OCI_SOURCE}}'
+      - '{{.HOST_BIN}} push --bundle {{.DIST_DIR}}/snowflake-mcp.mcpw --ref oci://{{.OCI_NAMESPACE}}/snowflake-mcp:{{.OCI_TAG}} --policy {{.POLICY_FILE}} --module snowflake --source {{.OCI_SOURCE}}'
+      - '{{.HOST_BIN}} push --bundle {{.DIST_DIR}}/gitlab-mcp.mcpw --ref oci://{{.OCI_NAMESPACE}}/gitlab-mcp:{{.OCI_TAG}} --policy {{.POLICY_FILE}} --module gitlab --source {{.OCI_SOURCE}}'

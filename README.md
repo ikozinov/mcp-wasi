@@ -1,0 +1,157 @@
+# `mcp-wasi`
+
+Security-first Go runtime (`wazero` + `mark3labs/mcp-go`) for running MCP servers as isolated, Ed25519-signed WebAssembly/WASI bundles (`.mcpw`) with safe in-place updates.
+
+## Key Capabilities
+
+- **Deny-by-default WASI sandbox (`wazero` Reactor):** zero host network, filesystem, `os/exec`, or `os.Environ()` inheritance unless explicitly granted in `policy.yaml`. Memory (`max_memory_mb`) and execution (`call_timeout`) limits automatically terminate runaway/OOM guests and transparently recover a clean instance on the next call.
+- **Zero-Exposure secrets & `ChainProvider`:** API tokens stay on the host. Outgoing HTTPS requests via `wasmhttp.NewClient()` have `Authorization` headers injected by the host HTTP Bridge only for `auth_profile.allowed_domains`, and stripped on cross-host redirects (`301`/`302`/`303`/`307`). Optional `expose_to_guest: true` secrets pass through a DLP scrubber (`[REDACTED]`).
+- **Signed `.mcpw` bundles & Capability Diff:** `tar.gz` archives (`manifest.yaml`, `manifest.sig`, `module.wasm`) are verified (Ed25519 signature, SHA-256, `wasmlint` ABI/import check, Capability Diff against `policy.yaml`) before any Wasm execution.
+- **Safe in-place updates:** `OnCallStatTrigger` checks `.mcpw` updates before `tools/call`, `tools/list`, and `resources/read`, warms up a shadow instance, drains in-flight calls on `v1`, emits `notifications/tools/list_changed`, and falls back to `keep-previous` on any validation/runtime failure.
+- **One binary, two modes:** `mcp-wasi run` (single-module stdio) and `mcp-wasi serve` (multi-module Gateway over Streamable HTTP or aggregated stdio with `tool_prefix` and collision rejection).
+
+## Quickstart (macOS / Go 1.27+)
+
+```bash
+# 1. Install local lint/security tools into .bin/
+task install-tools
+
+# 2. Build host binary, generate local-dev Ed25519 keys, compile Wasm modules, and pack .mcpw bundles
+task build
+
+# 3. Offline-verify all signed bundles against configs/policy.example.yaml
+task verify-all
+
+# 4. Run full quality gate (golangci-lint host + wasip1, go-arch-lint, govulncheck, go test -race ./...)
+task check
+```
+
+## Connecting to Local AI Clients (Cursor / Claude Desktop / Antigravity)
+
+Copy [configs/policy.example.yaml](./configs/policy.example.yaml) to `configs/policy.yaml`, set your domain (`company.atlassian.net` / `org-account.snowflakecomputing.com` / `gitlab.com` or self-hosted `gitlab.company.com`), create `~/Downloads/mcp-uploads` (if using `confl-mcp` file uploads), and export credentials in your environment (`CONFLUENCE_URL`, `CONFLUENCE_USERNAME`, `CONFLUENCE_API_TOKEN`, `JIRA_HOST`, `JIRA_EMAIL`, `JIRA_API_TOKEN`, `SNOWFLAKE_ACCOUNT`, `SNOWFLAKE_WAREHOUSE`, `SNOWFLAKE_PAT`, `GITLAB_PERSONAL_ACCESS_TOKEN`, and optionally `GITLAB_API_URL`).
+
+For Snowflake, create a **Programmatic Access Token (PAT)** in Snowsight (with a least-privilege `ROLE_RESTRICTION` for defense-in-depth alongside the guest's default read-only SQL guard).
+
+For self-hosted GitLab, replace `"gitlab.com"` with your instance host (e.g. `"gitlab.company.com"`) in `http.allowed_domains` and `auth_profiles.gitlab.allowed_domains` in `configs/policy.yaml`, and set `GITLAB_API_URL=https://gitlab.company.com` — no rebuild or re-signing of `dist/gitlab-mcp.mcpw` is needed (via `capabilities.http.domain_from_config`). To use `Authorization: Bearer` instead of `PRIVATE-TOKEN`, change `auth_profiles.gitlab.type` to `"bearer"` and remove `header_name`.
+
+### Mode 1: Single-Module Stdio (`mcp-wasi run`)
+
+```json
+{
+  "mcpServers": {
+    "confluence": {
+      "command": "/abs/path/to/mcp-wasi/bin/mcp-wasi",
+      "args": ["run", "--policy", "/abs/path/to/mcp-wasi/configs/policy.yaml", "--module", "confluence"],
+      "env": {
+        "CONFLUENCE_URL": "https://company.atlassian.net/wiki",
+        "CONFLUENCE_USERNAME": "you@company.com",
+        "CONFLUENCE_API_TOKEN": "your-api-token"
+      }
+    },
+    "jira": {
+      "command": "/abs/path/to/mcp-wasi/bin/mcp-wasi",
+      "args": ["run", "--policy", "/abs/path/to/mcp-wasi/configs/policy.yaml", "--module", "jira"],
+      "env": {
+        "JIRA_HOST": "company.atlassian.net",
+        "JIRA_EMAIL": "you@company.com",
+        "JIRA_API_TOKEN": "your-api-token"
+      }
+    },
+    "snowflake": {
+      "command": "/abs/path/to/mcp-wasi/bin/mcp-wasi",
+      "args": ["run", "--policy", "/abs/path/to/mcp-wasi/configs/policy.yaml", "--module", "snowflake"],
+      "env": {
+        "SNOWFLAKE_ACCOUNT": "org-account",
+        "SNOWFLAKE_WAREHOUSE": "COMPUTE_WH",
+        "SNOWFLAKE_DATABASE": "ANALYTICS",
+        "SNOWFLAKE_SCHEMA": "PUBLIC",
+        "SNOWFLAKE_PAT": "your-programmatic-access-token"
+      }
+    },
+    "gitlab": {
+      "command": "/abs/path/to/mcp-wasi/bin/mcp-wasi",
+      "args": ["run", "--policy", "/abs/path/to/mcp-wasi/configs/policy.yaml", "--module", "gitlab"],
+      "env": {
+        "GITLAB_PERSONAL_ACCESS_TOKEN": "glpat-your-token",
+        "GITLAB_API_URL": "https://gitlab.com"
+      }
+    }
+  }
+}
+```
+
+### Mode 2: Multi-Module Gateway (`mcp-wasi serve` Streamable HTTP)
+
+Start the Gateway locally (loopback-only by default):
+
+```bash
+task serve
+```
+
+Connect your client to `http://127.0.0.1:8080/mcp`:
+
+```json
+{
+  "mcpServers": {
+    "mcp-wasi-gateway": {
+      "url": "http://127.0.0.1:8080/mcp"
+    }
+  }
+}
+```
+
+## Distributing `.mcpw` via OCI Registries (GHCR / Docker Hub / Nexus / Harbor)
+
+Signed `.mcpw` bundles can be stored and distributed in any standard OCI Distribution v2 registry (`ghcr.io`, `docker.io`, Sonatype Nexus 3, Harbor, Artifactory, ECR/ACR/GAR) using an OCI 1.0-compatible single-layer profile (`application/vnd.mcpw.config.v1+json` + byte-identical `.mcpw` layer `application/vnd.mcpw.bundle.v1+tar+gzip`).
+
+Runtime commands (`mcp-wasi run` and `mcp-wasi serve`) remain completely decoupled from registries; `mcp-wasi pull` atomically replaces the local `.mcpw` file so a running host picks up updates seamlessly via `OnCallStatTrigger`.
+
+### Published GHCR Bundles
+
+CI publishes signed bundles for all reference modules on every push to `main`:
+
+- `oci://ghcr.io/ikozinov/mcp-wasi/hello:1.0.0` (and `:latest`)
+- `oci://ghcr.io/ikozinov/mcp-wasi/confl-mcp:1.0.0` (and `:latest`)
+- `oci://ghcr.io/ikozinov/mcp-wasi/jira-mcp:1.0.0` (and `:latest`)
+- `oci://ghcr.io/ikozinov/mcp-wasi/snowflake-mcp:1.0.0` (and `:latest`)
+- `oci://ghcr.io/ikozinov/mcp-wasi/gitlab-mcp:1.0.0` (and `:latest`)
+
+### Authentication & Corporate TLS
+
+`mcp-wasi` resolves registry credentials in priority order (no `--password` CLI flag is accepted to prevent secret leakage in `ps`/shell history):
+1. `--username <user> --password-stdin`
+2. Environment variables `MCP_WASI_REGISTRY_USERNAME` and `MCP_WASI_REGISTRY_PASSWORD`
+3. Docker credential store (`~/.docker/config.json`, `DOCKER_CONFIG`, OS keychain helpers via `docker login <registry>`)
+4. Anonymous access (public repositories)
+
+For self-hosted corporate registries (Nexus / Harbor / Artifactory) with an internal CA, pass `--ca-file ./corp-ca.pem`. Use `--plain-http` only for local dev/test registries.
+
+### OCI CLI Examples
+
+```bash
+# Push a signed bundle (verified against policy before upload)
+gh auth token | bin/mcp-wasi push \
+  --bundle ./dist/gitlab-mcp.mcpw \
+  --ref oci://ghcr.io/ikozinov/mcp-wasi/gitlab-mcp:1.0.0 \
+  --policy ./configs/policy.example.yaml \
+  --module gitlab \
+  --source https://github.com/ikozinov/mcp-wasi \
+  --username ikozinov \
+  --password-stdin
+
+# Inspect metadata & capabilities WITHOUT downloading the .mcpw layer
+bin/mcp-wasi inspect --ref oci://ghcr.io/ikozinov/mcp-wasi/gitlab-mcp:1.0.0
+
+# Remote Ed25519 + wasmlint + Capability Diff verification in memory (no disk write)
+bin/mcp-wasi verify \
+  --bundle oci://ghcr.io/ikozinov/mcp-wasi/gitlab-mcp:1.0.0 \
+  --policy ./configs/policy.ghcr.yaml \
+  --module gitlab
+
+# Pull with full pre-write verification (by tag or immutable @sha256:...) and atomic rename
+bin/mcp-wasi pull \
+  --ref oci://ghcr.io/ikozinov/mcp-wasi/gitlab-mcp:1.0.0 \
+  --out ./dist/gitlab-mcp.mcpw \
+  --policy ./configs/policy.ghcr.yaml \
+  --module gitlab
+```

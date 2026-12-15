@@ -1,0 +1,192 @@
+version: "1"
+
+# Trusted Ed25519 public keys for verifying signed .mcpw bundles
+trusted_keys:
+  local-dev:
+    algorithm: "ed25519"
+    public_key_file: "../keys/local-dev.pub"
+
+# Ordered secret/config providers (ChainProvider)
+providers:
+  - type: "env"
+    name: "host-env"
+
+defaults:
+  max_memory_mb: 128
+  call_timeout: "60s"
+  drain_timeout: "30s"
+  max_http_response_mb: 32
+
+modules:
+  hello:
+    bundle: "../dist/hello.mcpw"
+    enabled: false
+    limits:
+      max_memory_mb: 64
+      call_timeout: "15s"
+
+  confluence:
+    bundle: "../dist/confl-mcp.mcpw"
+    enabled: true
+    # confl-mcp tools already start with confluence_*
+    tool_prefix: ""
+
+    config:
+      CONFLUENCE_URL:
+        from_provider: "CONFLUENCE_URL"
+      CONFLUENCE_SPACES_FILTER:
+        from_provider: "CONFLUENCE_SPACES_FILTER"
+        optional: true
+
+    secrets:
+      confluence_user:
+        from_provider: "CONFLUENCE_USERNAME"
+        expose_to_guest: false
+      confluence_token:
+        from_provider: "CONFLUENCE_API_TOKEN"
+        expose_to_guest: false
+
+    http:
+      allowed_domains:
+        - "company.atlassian.net"
+        - "api.media.atlassian.com"
+      auth_profiles:
+        confluence:
+          type: "basic"
+          username_secret: "confluence_user"
+          password_secret: "confluence_token"
+          allowed_domains:
+            - "company.atlassian.net"
+
+    fs:
+      mounts:
+        - host_path: "~/Downloads/mcp-uploads"
+          guest_path: "/uploads"
+          mode: "ro"
+
+    limits:
+      max_memory_mb: 128
+      call_timeout: "75s"
+
+  jira:
+    bundle: "../dist/jira-mcp.mcpw"
+    enabled: true
+    tool_prefix: "jira_"
+
+    config:
+      JIRA_HOST:
+        from_provider: "JIRA_HOST"
+      JIRA_ATTACHMENT_MAX_MB:
+        value: "32"
+        optional: true
+
+    secrets:
+      jira_email:
+        from_provider: "JIRA_EMAIL"
+        expose_to_guest: false
+      jira_token:
+        from_provider: "JIRA_API_TOKEN"
+        expose_to_guest: false
+
+    http:
+      allowed_domains:
+        - "company.atlassian.net"
+        - "api.media.atlassian.com"
+      auth_profiles:
+        jira:
+          type: "basic"
+          username_secret: "jira_email"
+          password_secret: "jira_token"
+          allowed_domains:
+            - "company.atlassian.net"
+
+    limits:
+      max_memory_mb: 256
+      call_timeout: "60s"
+
+  snowflake:
+    bundle: "../dist/snowflake-mcp.mcpw"
+    enabled: true
+    tool_prefix: "snowflake_"
+
+    config:
+      SNOWFLAKE_ACCOUNT:
+        from_provider: "SNOWFLAKE_ACCOUNT"
+      SNOWFLAKE_WAREHOUSE:
+        from_provider: "SNOWFLAKE_WAREHOUSE"
+        optional: true
+      SNOWFLAKE_DATABASE:
+        from_provider: "SNOWFLAKE_DATABASE"
+        optional: true
+      SNOWFLAKE_SCHEMA:
+        from_provider: "SNOWFLAKE_SCHEMA"
+        optional: true
+      SNOWFLAKE_ROLE:
+        from_provider: "SNOWFLAKE_ROLE"
+        optional: true
+      SNOWFLAKE_READ_ONLY:
+        value: "true"
+        optional: true
+      SNOWFLAKE_TIMEOUT_SEC:
+        value: "60"
+        optional: true
+      SNOWFLAKE_MAX_ROWS:
+        value: "100"
+        optional: true
+
+    secrets:
+      snowflake_pat:
+        from_provider: "SNOWFLAKE_PAT"
+        expose_to_guest: false
+
+    http:
+      allowed_domains:
+        - "org-account.snowflakecomputing.com"
+      auth_profiles:
+        snowflake:
+          type: "bearer"
+          token_secret: "snowflake_pat"
+          allowed_domains:
+            - "org-account.snowflakecomputing.com"
+
+    limits:
+      max_memory_mb: 128
+      call_timeout: "90s"
+      max_http_response_mb: 32
+
+  gitlab:
+    bundle: "../dist/gitlab-mcp.mcpw"
+    enabled: true
+    tool_prefix: "gitlab_"
+
+    config:
+      GITLAB_API_URL:
+        from_provider: "GITLAB_API_URL"
+        value: "https://gitlab.com"
+      GITLAB_DEFAULT_PER_PAGE:
+        value: "50"
+        optional: true
+      GITLAB_MAX_FILE_KB:
+        value: "1024"
+        optional: true
+
+    secrets:
+      gitlab_pat:
+        from_provider: "GITLAB_PERSONAL_ACCESS_TOKEN"
+        expose_to_guest: false
+
+    http:
+      allowed_domains:
+        - "gitlab.com"
+      auth_profiles:
+        gitlab:
+          type: "header"
+          header_name: "PRIVATE-TOKEN"
+          token_secret: "gitlab_pat"
+          allowed_domains:
+            - "gitlab.com"
+
+    limits:
+      max_memory_mb: 128
+      call_timeout: "60s"
+      max_http_response_mb: 32

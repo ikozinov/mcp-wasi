@@ -1,0 +1,52 @@
+---
+type: Index
+title: "mcp-wasi Knowledge Graph Index"
+status: active
+created_at: 2026-12-14
+updated_at: 2026-12-14
+tags: [index, okf, mcp-wasi]
+---
+
+# `mcp-wasi` — Root Knowledge Index
+
+Корневой узел графа знаний (OKF + SDD) проекта **`mcp-wasi`** — security-first Go-рантайма на базе `wazero` для запуска MCP-серверов как изолированных подписанных Wasm/WASI бандлов (`.mcpw`) с безопасным in-place обновлением.
+
+## Навигация
+
+- [Project Summary & Concepts](./_README.md)
+- [Architecture & Decision Changelog](./log.md)
+- [Workspace Map](./_workspace.map)
+
+## Архитектура и ADR (`_topics/`)
+
+- [Architecture Overview — `mcp-wasi`](./_topics/architecture-overview.md)
+- [ADR-001: Tool-level Guest-Host ABI (Go `wasip1` Reactor)](./_topics/adr-001-guest-host-abi.md)
+- [ADR-002: Security-First модель, Zero-Exposure секреты и `ChainProvider`](./_topics/adr-002-security-secrets-providers.md)
+- [ADR-003: Формат подписанного бандла `.mcpw` и безопасное In-Place обновление](./_topics/adr-003-bundle-and-inplace-update.md)
+- [ADR-004: Стратегия тестирования с фейками, статический анализ Go/WASI и архитектурные линтеры](./_topics/adr-004-quality-testing-linting.md)
+- [ADR-005: Хранение и дистрибуция бандлов `.mcpw` в стандартных OCI-реестрах](./_topics/adr-005-oci-bundle-distribution.md)
+- [Анализ эталонных серверов `mcp-servers-go` и план портирования `confl-mcp` / `jira-mcp`](./_topics/reference-mcp-servers-analysis.md)
+
+## Спецификации и задачи (`_requirements/`)
+
+- **[REQ-001](./_requirements/docs/REQ-001.md)** `[P0]` — Спецификация реализации MVP `mcp-wasi`
+  - [TASK-007](./_requirements/docs/TASK-007.md) `[P0]` — M0: Quality Gate & Tooling Bootstrap (`golangci-lint v2`, `go-arch-lint`, `govulncheck`, `.golangci-wasm.yml`, `Taskfile.yml`)
+  - [TASK-001](./_requirements/docs/TASK-001.md) `[P0]` — M1: Tool-level ABI v1, Go Guest SDK (`sdk/guest`), `wazero` Reactor Engine, `hello` & `evil` fixtures
+  - [TASK-002](./_requirements/docs/TASK-002.md) `[P0]` — M2: Подписанный бандл `.mcpw` (Ed25519 + SHA-256), `internal/wasmlint` & CLI (`keygen`/`pack`/`verify`)
+  - [TASK-003](./_requirements/docs/TASK-003.md) `[P0]` — M3: `ChainProvider` (`EnvProvider`), Policy Engine, Host HTTP Bridge (Zero-Exposure Auth + DLP) & WASI FS
+  - [TASK-004](./_requirements/docs/TASK-004.md) `[P0]` — M4: Движок безопасного In-Place обновления (`OnCallStatTrigger`, Shadow Warm-up, Drain, `keep-previous`)
+  - [TASK-005](./_requirements/docs/TASK-005.md) `[P0]` — M5: MCP Host (`mark3labs/mcp-go`) — `run` (stdio) & `serve` (Gateway: Streamable HTTP / stdio)
+  - [TASK-006](./_requirements/docs/TASK-006.md) `[P1]` — M6: Портирование `confl-mcp` & `jira-mcp` в `.mcpw` + `Taskfile.yml` и E2E на macOS
+- **[REQ-002](./_requirements/docs/REQ-002.md)** `[P2]` — Фаза 2 Roadmap: Corporate Hardening (SSRF, Tool RBAC, SIEM Audit, Vault/Keychain, OCI & Admin API)
+- **[REQ-003](./_requirements/docs/REQ-003.md)** `[P1]` — Пример сервера `examples/snowflake-mcp` (Snowflake SQL REST API v2 + Zero-Exposure PAT Auth)
+  - [TASK-008](./_requirements/docs/TASK-008.md) `[P1]` — Context-aware WASI `WithNanosleep` в `internal/runtime` + тесты таймаута спящего гостя
+  - [TASK-009](./_requirements/docs/TASK-009.md) `[P1]` — Реализация `examples/snowflake-mcp` (SQL API v2, PAT, 202 polling + cancel, multi-partition + gzip, Read-Only guard, `jsonv2` декодер, форматтеры, 5 тулов)
+  - [TASK-010](./_requirements/docs/TASK-010.md) `[P1]` — Интеграция в `policy.example.yaml`, `Taskfile.yml`, `README.md` и E2E-тесты с Fake Snowflake SQL API v2
+- **[REQ-004](./_requirements/docs/REQ-004.md)** `[P1]` — Портирование `gitlab-mcp-go` -> `examples/gitlab-mcp` (`client-go` + Zero-Exposure `PRIVATE-TOKEN` + Self-Hosted `domain_from_config`)
+  - [TASK-011](./_requirements/docs/TASK-011.md) `[P1]` — `capabilities.http.domain_from_config` в `internal/bundle`, `internal/policy` и `internal/updater` + тесты
+  - [TASK-012](./_requirements/docs/TASK-012.md) `[P1]` — Реализация `examples/gitlab-mcp` (`client-go` поверх `wasmhttp`, 4 тула, пагинация, защита файлов, unit-тесты)
+  - [TASK-013](./_requirements/docs/TASK-013.md) `[P1]` — Интеграция в `policy.example.yaml`, `Taskfile.yml`, `README.md` и E2E-тесты с Fake GitLab API v4
+- **[REQ-005](./_requirements/docs/REQ-005.md)** `[P1]` — Поддержка OCI-реестров для `.mcpw` (GHCR, Docker Hub, Nexus, Harbor): формат, CLI (`push`/`pull`/`inspect`/`verify oci://`) и демо на `ghcr.io`
+  - [TASK-014](./_requirements/docs/TASK-014.md) `[P1]` — Расширение `internal/bundle` и пакет `internal/oci` (`oras-go v2`, Auth, TLS, Fake Registry с Nexus-strict)
+  - [TASK-015](./_requirements/docs/TASK-015.md) `[P1]` — CLI-команды `push`, `pull`, `inspect` и поддержка `oci://` в `verify` + CLI-тесты
+  - [TASK-016](./_requirements/docs/TASK-016.md) `[P1]` — E2E-тесты OCI (+ живой in-place update), `README.md`/`Taskfile.yml` и живое демо на `ghcr.io/ikozinov`

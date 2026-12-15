@@ -1,0 +1,23 @@
+schema_version: "1"
+name: "gitlab-mcp"
+version: "1.0.0"
+abi_version: 1
+wasm_sha256: ""
+built_at: ""
+
+capabilities:
+  http:
+    domain_from_config:
+      - "GITLAB_API_URL"
+    auth_profiles:
+      - "gitlab"
+  config:
+    required:
+      - "GITLAB_API_URL"
+    optional:
+      - "GITLAB_DEFAULT_PER_PAGE"
+      - "GITLAB_MAX_FILE_KB"
+  secrets:
+    expose_to_guest: []
+  resources:
+    recommended_memory_mb: 128

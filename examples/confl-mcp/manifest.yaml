@@ -1,0 +1,28 @@
+schema_version: "1"
+name: "confl-mcp"
+version: "1.0.0"
+abi_version: 1
+wasm_sha256: ""
+built_at: ""
+
+capabilities:
+  http:
+    domains:
+      - "*.atlassian.net"
+      - "api.media.atlassian.com"
+    auth_profiles:
+      - "confluence"
+  config:
+    required:
+      - "CONFLUENCE_URL"
+    optional:
+      - "CONFLUENCE_SPACES_FILTER"
+  secrets:
+    expose_to_guest: []
+  fs:
+    mounts:
+      - guest_path: "/uploads"
+        mode: "ro"
+        optional: true
+  resources:
+    recommended_memory_mb: 128

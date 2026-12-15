@@ -1,0 +1,167 @@
+name: CI & Publish .mcpw Bundles to GHCR
+
+on:
+  push:
+    branches:
+      - main
+  pull_request:
+    branches:
+      - main
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  check:
+    name: Build, Verify & Quality Gate
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Go
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: true
+
+      - name: Install Task
+        uses: arduino/setup-task@v2
+
+      - name: Install lint and security tools
+        run: task install-tools
+
+      - name: Build host, WASI modules, and local bundles
+        run: task build
+
+      - name: Verify local bundles against policy.example.yaml
+        run: task verify-all
+
+      - name: Run full quality gate (lint + race tests)
+        run: task check
+
+  publish-ghcr:
+    name: Sign & Publish .mcpw Bundles to GHCR
+    needs: check
+    if: github.event_name == 'workflow_dispatch' || (github.event_name == 'push' && github.ref == 'refs/heads/main')
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Go
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: true
+
+      - name: Install Task
+        uses: arduino/setup-task@v2
+
+      - name: Build host binary and all WASI modules
+        run: task build-host build-hello build-confl build-jira build-snowflake build-gitlab
+
+      - name: Write CI signing private key
+        env:
+          CI_SIGNING_KEY: ${{ secrets.MCP_WASI_SIGNING_PRIVATE_KEY }}
+        run: |
+          if [ -z "$CI_SIGNING_KEY" ]; then
+            echo "MCP_WASI_SIGNING_PRIVATE_KEY secret is not configured" >&2
+            exit 1
+          fi
+          printf '%s\n' "$CI_SIGNING_KEY" > "$RUNNER_TEMP/ci-release.key"
+          chmod 0600 "$RUNNER_TEMP/ci-release.key"
+
+      - name: Pack, verify, push, and verify GHCR bundles
+        env:
+          GHCR_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GITHUB_OWNER: ${{ github.repository_owner }}
+          REPO_URL: https://github.com/${{ github.repository }}
+        run: |
+          set -euo pipefail
+          OWNER_LOWER="$(echo "$GITHUB_OWNER" | tr '[:upper:]' '[:lower:]')"
+          mkdir -p "$RUNNER_TEMP/pulled"
+
+          echo "### Published \`.mcpw\` OCI Bundles (\`ghcr.io/${OWNER_LOWER}/mcp-wasi/*\`)" >> "$GITHUB_STEP_SUMMARY"
+          echo "" >> "$GITHUB_STEP_SUMMARY"
+          echo "| Bundle | Module | Tag | Manifest Digest | Layer SHA-256 |" >> "$GITHUB_STEP_SUMMARY"
+          echo "|---|---|---|---|---|" >> "$GITHUB_STEP_SUMMARY"
+
+          # Format: bundle_name|wasm_file|manifest_dir|policy_module|description
+          BUNDLES=(
+            "hello|hello.wasm|examples/hello|hello|Hello WASI MCP reference fixture"
+            "confl-mcp|confl-mcp.wasm|examples/confl-mcp|confluence|Confluence read/write MCP server (WASI)"
+            "jira-mcp|jira-mcp.wasm|examples/jira-mcp|jira|Jira MCP server with attachment resources (WASI)"
+            "snowflake-mcp|snowflake-mcp.wasm|examples/snowflake-mcp|snowflake|Snowflake SQL REST API v2 read-only MCP server (WASI)"
+            "gitlab-mcp|gitlab-mcp.wasm|examples/gitlab-mcp|gitlab|GitLab read-only MCP server with self-hosted support (WASI)"
+          )
+
+          for entry in "${BUNDLES[@]}"; do
+            IFS='|' read -r name wasm_file man_dir mod_id desc <<< "$entry"
+            manifest_path="${man_dir}/manifest.yaml"
+            version="$(awk -F'"' '/^version:/ {print $2; exit}' "$manifest_path")"
+            bundle_path="dist/${name}.mcpw"
+
+            ./bin/mcp-wasi pack \
+              --wasm "dist/${wasm_file}" \
+              --manifest "$manifest_path" \
+              --key "$RUNNER_TEMP/ci-release.key" \
+              --key-id ci-release \
+              --out "$bundle_path"
+
+            ./bin/mcp-wasi verify \
+              --bundle "$bundle_path" \
+              --policy configs/policy.ghcr.yaml \
+              --module "$mod_id"
+
+            for tag in "$version" "latest"; do
+              ref="oci://ghcr.io/${OWNER_LOWER}/mcp-wasi/${name}:${tag}"
+              printf '%s' "$GHCR_TOKEN" | ./bin/mcp-wasi push \
+                --bundle "$bundle_path" \
+                --ref "$ref" \
+                --policy configs/policy.ghcr.yaml \
+                --module "$mod_id" \
+                --source "$REPO_URL" \
+                --description "$desc" \
+                --username "${{ github.actor }}" \
+                --password-stdin
+            done
+
+            ver_ref="oci://ghcr.io/${OWNER_LOWER}/mcp-wasi/${name}:${version}"
+            inspect_json="$("$PWD/bin/mcp-wasi" inspect --ref "$ver_ref" --json --username "${{ github.actor }}" --password-stdin <<< "$GHCR_TOKEN")"
+            manifest_digest="$(printf '%s' "$inspect_json" | python3 -c 'import json,sys; print(json.load(sys.stdin)["manifest_digest"])')"
+            layer_digest="$(printf '%s' "$inspect_json" | python3 -c 'import json,sys; print(json.load(sys.stdin)["layer_digest"])')"
+
+            printf '%s' "$GHCR_TOKEN" | ./bin/mcp-wasi verify \
+              --bundle "$ver_ref" \
+              --policy configs/policy.ghcr.yaml \
+              --module "$mod_id" \
+              --username "${{ github.actor }}" \
+              --password-stdin
+
+            pulled_file="$RUNNER_TEMP/pulled/${name}.mcpw"
+            printf '%s' "$GHCR_TOKEN" | ./bin/mcp-wasi pull \
+              --ref "$ver_ref" \
+              --out "$pulled_file" \
+              --policy configs/policy.ghcr.yaml \
+              --module "$mod_id" \
+              --username "${{ github.actor }}" \
+              --password-stdin
+
+            local_sha="$(sha256sum "$bundle_path" | awk '{print $1}')"
+            pulled_sha="$(sha256sum "$pulled_file" | awk '{print $1}')"
+            if [ "$local_sha" != "$pulled_sha" ]; then
+              echo "SHA256 mismatch for ${name}: local=${local_sha} pulled=${pulled_sha}" >&2
+              exit 1
+            fi
+
+            echo "| \`${name}\` | \`${mod_id}\` | \`${version}\`, \`latest\` | \`${manifest_digest}\` | \`${layer_digest}\` |" >> "$GITHUB_STEP_SUMMARY"
+          done
+
+      - name: Cleanup signing key
+        if: always()
+        run: rm -f "$RUNNER_TEMP/ci-release.key"

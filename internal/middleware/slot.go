@@ -78,6 +78,16 @@ func NewMiddlewareSlot(cfg SlotConfig) *MiddlewareSlot {
 	}
 }
 
+// Name returns the signed manifest name of the active middleware revision.
+func (s *MiddlewareSlot) Name() string {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	if s.active == nil {
+		return ""
+	}
+	return s.active.manifest.Name
+}
+
 // InstanceID returns the pipeline step's unique instance identifier.
 func (s *MiddlewareSlot) InstanceID() string {
 	return s.cfg.InstanceID

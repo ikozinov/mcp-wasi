@@ -1,0 +1,18 @@
+{
+  "on_write": "deny",
+  "write_scopes": [],
+  "template_guard": "strict",
+  "limits": {
+    "max_query_bytes": 262144,
+    "max_nested_sql_depth": 3,
+    "max_json_depth": 64,
+    "max_pipeline_stages": 128
+  },
+  "mongo": {
+    "command_paths": ["command", "query", "cmd"],
+    "pipeline_paths": ["pipeline"],
+    "filter_paths": ["filter", "query_filter"],
+    "extra_denied_stages": [],
+    "extra_denied_commands": []
+  }
+}

@@ -16,6 +16,7 @@ import (
 // Middleware is the unified host-side interceptor interface implemented by both
 // signed Wasm bundles (MiddlewareSlot) and built-in Go middlewares (builtin:*).
 type Middleware interface {
+	Name() string
 	InstanceID() string
 	Hooks() []string
 	HasHook(hook string) bool

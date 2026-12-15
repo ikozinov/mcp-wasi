@@ -27,6 +27,7 @@ tags: [index, okf, mcp-wasi]
 - [ADR-005: Хранение и дистрибуция бандлов `.mcpw` в стандартных OCI-реестрах](./_topics/adr-005-oci-bundle-distribution.md)
 - [ADR-006: Модель доступа к тулам (`Tool Scopes`, режимы `ro`/`rw`/`full`, адаптивные Guards и MCP `ToolAnnotations`)](./_topics/adr-006-tool-scopes-and-access-control.md)
 - [ADR-007: Подсистема мидлварей (`.mcpwm` + Go Built-ins, Onion Pipeline, `Warm Instance Pool`, Zero I/O и `Namespaced State Store`)](./_topics/adr-007-middleware-subsystem.md)
+- [ADR-008: Диалектные SQL/MongoDB мидлвари `mw-sqlguard` на базе `bytebase/omni`](./_topics/adr-008-mw-sqlguard.md)
 - [Анализ эталонных серверов `mcp-servers-go` и план портирования `confl-mcp` / `jira-mcp`](./_topics/reference-mcp-servers-analysis.md)
 
 ## Спецификации и задачи (`_requirements/`)
@@ -61,3 +62,8 @@ tags: [index, okf, mcp-wasi]
   - [TASK-021](./_requirements/docs/TASK-021.md) `[P1]` — Схема `policy.yaml` (`context`, `middlewares`, `pipeline`, Matchers), `Warm Instance Pool` и `MiddlewareSlot`
   - [TASK-022](./_requirements/docs/TASK-022.md) `[P1]` — `Onion Pipeline`, `Namespaced State Store`, монотонные `taints`, Pluggable Hooks, `builtin: kill_switch` и интеграция в `mcphost`
   - [TASK-023](./_requirements/docs/TASK-023.md) `[P1]` — Эталонная мидлварь `examples/mw-dry-run` (`.mcpwm`), фикстура `evil-mw`, конфиги, E2E-тесты и Quality Gate
+- **[REQ-008](./_requirements/docs/REQ-008.md)** `[P1]` — Диалектные мидлвари `mw-sqlguard` (`mw-sqlguard-snowflake`, `mw-sqlguard-pg`, `mw-sqlguard-mongo`) на базе `bytebase/omni`
+  - [TASK-024](./_requirements/docs/TASK-024.md) `[P1]` — Ядро классификатора (`internal/guard`) и оболочка мидлвари (`internal/shell`)
+  - [TASK-025](./_requirements/docs/TASK-025.md) `[P1]` — Диалекты PostgreSQL и Snowflake (`bytebase/omni`), точки входа `.mcpwm`, корпуса, консистентность и фаззинг
+  - [TASK-026](./_requirements/docs/TASK-026.md) `[P1]` — Диалект MongoDB (`internal/dialect/mongo` и `cmd/mw-sqlguard-mongo`, RunCommand + `pipeline`/`filter`)
+  - [TASK-027](./_requirements/docs/TASK-027.md) `[P1]` — Миграция `examples/snowflake-mcp`, интеграция в `policy.yaml` / `Taskfile.yml`, E2E-тесты и Quality Gate

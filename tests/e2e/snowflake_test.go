@@ -216,6 +216,12 @@ func (f *fakeSnowflakeServer) handleSubmit(w http.ResponseWriter, r *http.Reques
 			"resultSetMetaData": {"numRows": 1, "rowType": [{"name": "number of rows inserted", "type": "FIXED"}]},
 			"data": [["1"]]
 		}`))
+	case strings.HasPrefix(sqlUpper, "SELECT "):
+		_, _ = w.Write([]byte(`{
+			"statementHandle": "h-e2e-sel",
+			"resultSetMetaData": {"numRows": 1, "format": "jsonv2", "rowType": [{"name": "VAL", "type": "TEXT"}]},
+			"data": [["ok"]]
+		}`))
 	default:
 		http.NotFound(w, r)
 	}
@@ -261,7 +267,7 @@ func (f *fakeSnowflakeServer) handleGetStatement(w http.ResponseWriter, r *http.
 	}
 }
 
-func writeSnowflakePolicy(t *testing.T, dir, pubPem, bundlePath string) string {
+func writeSnowflakePolicy(t *testing.T, dir, pubPem, bundlePath, sqlguardBundlePath string) string {
 	t.Helper()
 	polPath := filepath.Join(dir, "policy.yaml")
 	polYAML := fmt.Sprintf(`version: "1"
@@ -342,11 +348,47 @@ modules:
     limits:
       max_memory_mb: 128
       call_timeout: "15s"
-`, pubPem, bundlePath, bundlePath)
+
+middlewares:
+  sqlguard_snowflake:
+    bundle: %q
+    failure_policy: "fail_closed"
+    limits:
+      max_memory_mb: 128
+      recycle_memory_mb: 64
+      call_timeout: "2s"
+pipeline:
+  - middleware: "sqlguard_snowflake"
+    instance_id: "sf_guard"
+    match:
+      tags: ["sql:snowflake"]
+    config:
+      arg_paths: ["sql"]
+      on_write: "allow_if_scope"
+      write_scopes: ["query:write"]
+`, pubPem, bundlePath, bundlePath, sqlguardBundlePath)
 	if err := os.WriteFile(polPath, []byte(polYAML), 0o600); err != nil {
 		t.Fatal(err)
 	}
 	return polPath
+}
+
+func packSnowflakeGuardE2E(t *testing.T, keys testutil.KeyMaterial, outPath string) {
+	t.Helper()
+	const sfGuardMan = `schema_version: "1"
+kind: "middleware"
+name: "mw-sqlguard-snowflake"
+version: "1.0.0"
+abi_version: 1
+middleware:
+  hooks: ["pre_call"]
+  default_failure_policy: "fail_closed"
+capabilities:
+  resources:
+    recommended_memory_mb: 128
+`
+	const sfGuardCfg = `{"arg_paths":["sql","query","statement"],"on_write":"deny","allow_explain_analyze":true,"template_guard":"strict"}`
+	packMiddlewareBundleE2E(t, distWasmPath(t, "mw-sqlguard-snowflake.wasm"), sfGuardMan, sfGuardCfg, keys, outPath)
 }
 
 func TestE2ESnowflakeRunStdio(t *testing.T) {
@@ -359,7 +401,9 @@ func TestE2ESnowflakeRunStdio(t *testing.T) {
 	keys := testutil.GenerateTestKeys(t, dir, "dev")
 	bundlePath := filepath.Join(dir, "snowflake-mcp.mcpw")
 	testutil.PackBundleFile(t, distWasmPath(t, "snowflake-mcp.wasm"), snowflakeTestManifest, keys, bundlePath)
-	polPath := writeSnowflakePolicy(t, dir, keys.PubPem, bundlePath)
+	sfGuardPath := filepath.Join(dir, "mw-sqlguard-snowflake.mcpwm")
+	packSnowflakeGuardE2E(t, keys, sfGuardPath)
+	polPath := writeSnowflakePolicy(t, dir, keys.PubPem, bundlePath, sfGuardPath)
 
 	env := []string{
 		"E2E_SNOWFLAKE_ACCOUNT=" + fake.srv.URL,
@@ -488,22 +532,50 @@ func TestE2ESnowflakeRunStdio(t *testing.T) {
 			t.Fatalf("expected code & sqlState in error, got: %s", errTxt)
 		}
 
-		// 6. Read-only guard blocks DROP TABLE locally without sending HTTP request.
+		// 6. Read-only AST guard allows Snowflake-specific SELECT constructs and blocks writes/bypasses before HTTP.
+		for _, okSQL := range []string{
+			"SELECT parcel_id, dense_rank() OVER (PARTITION BY hub_code ORDER BY dispatched_at DESC) AS rank_pos FROM cargo_batches QUALIFY rank_pos = 1",
+			"SELECT * EXCLUDE (internal_audit_hash) FROM invoice_entries",
+			"SELECT elem.value FROM telemetry_frames, LATERAL FLATTEN(input => telemetry_frames.metrics_json) elem",
+		} {
+			okRes, okErr := c.CallTool(ctx, mcp.CallToolRequest{
+				Params: mcp.CallToolParams{
+					Name:      "snowflake_execute_query",
+					Arguments: map[string]any{"sql": okSQL},
+				},
+			})
+			if okErr != nil || okRes.IsError {
+				t.Fatalf("expected Snowflake read query %q to succeed in RO mode, got res=%+v err=%v", okSQL, okRes, okErr)
+			}
+		}
+
 		fake.mu.Lock()
 		beforeGuardCount := len(fake.statements)
 		fake.mu.Unlock()
 
-		dropRes, err := c.CallTool(ctx, mcp.CallToolRequest{
-			Params: mcp.CallToolParams{
-				Name:      "snowflake_execute_query",
-				Arguments: map[string]any{"sql": "DROP TABLE orders"},
-			},
-		})
-		if err != nil || !dropRes.IsError {
-			t.Fatalf("expected DROP TABLE to be blocked by read-only guard, got res=%+v err=%v", dropRes, err)
+		blockedInRO := []struct {
+			sql     string
+			wantSub string
+		}{
+			{"DROP TABLE orders", "query:write"},
+			{"SELECT SYSTEM$CANCEL_ALL_QUERIES()", "query:write"},
+			{"SELECT 1; DROP TABLE orders", ""},
+			{"SELECT 1 // ; DROP TABLE port_berths", "byte=9"},
+			{"COPY INTO @export_stage FROM telemetry_frames", "query:write"},
 		}
-		if !strings.Contains(dropRes.Content[0].(mcp.TextContent).Text, "query:write") {
-			t.Fatalf("unexpected read-only guard error: %s", dropRes.Content[0].(mcp.TextContent).Text)
+		for _, tc := range blockedInRO {
+			bRes, bErr := c.CallTool(ctx, mcp.CallToolRequest{
+				Params: mcp.CallToolParams{
+					Name:      "snowflake_execute_query",
+					Arguments: map[string]any{"sql": tc.sql},
+				},
+			})
+			if bErr != nil || !bRes.IsError {
+				t.Fatalf("expected %q to be blocked by mw-sqlguard-snowflake, got res=%+v err=%v", tc.sql, bRes, bErr)
+			}
+			if tc.wantSub != "" && !strings.Contains(bRes.Content[0].(mcp.TextContent).Text, tc.wantSub) {
+				t.Fatalf("blocked %q error = %q, want substring %q", tc.sql, bRes.Content[0].(mcp.TextContent).Text, tc.wantSub)
+			}
 		}
 		fake.mu.Lock()
 		afterGuardCount := len(fake.statements)
@@ -556,20 +628,20 @@ func TestE2ESnowflakeRunStdio(t *testing.T) {
 		tokenTypes := append([]string(nil), fake.tokenTypeHeaders...)
 		fake.mu.Unlock()
 
-		if len(stmts) < 9 {
-			t.Fatalf("expected >= 9 statements recorded, got %d", len(stmts))
+		if len(stmts) < 12 {
+			t.Fatalf("expected >= 12 statements recorded, got %d", len(stmts))
 		}
 		if stmts[1].Warehouse != "E2E_WH" || stmts[1].Role != "E2E_ROLE" || stmts[1].Database != "ARG_DB" || stmts[1].Schema != "ARG_SCHEMA" {
 			t.Fatalf("unexpected statement[1] context fields: %+v", stmts[1])
 		}
-		if stmts[7].Statement != `SHOW OBJECTS IN SCHEMA "E2E_DB"."PUBLIC"` {
-			t.Fatalf("expected SHOW OBJECTS query, got: %q", stmts[7].Statement)
+		if stmts[len(stmts)-3].Statement != `SHOW OBJECTS IN SCHEMA "E2E_DB"."PUBLIC"` {
+			t.Fatalf("expected SHOW OBJECTS query, got: %q", stmts[len(stmts)-3].Statement)
 		}
-		if stmts[8].Statement != `SHOW TABLES IN SCHEMA "E2E_DB"."PUBLIC"` {
-			t.Fatalf("expected SHOW TABLES query, got: %q", stmts[8].Statement)
+		if stmts[len(stmts)-2].Statement != `SHOW TABLES IN SCHEMA "E2E_DB"."PUBLIC"` {
+			t.Fatalf("expected SHOW TABLES query, got: %q", stmts[len(stmts)-2].Statement)
 		}
-		if stmts[9].Statement != `DESCRIBE TABLE "E2E_DB"."PUBLIC"."ORDERS"` {
-			t.Fatalf("expected DESCRIBE TABLE query, got: %q", stmts[9].Statement)
+		if stmts[len(stmts)-1].Statement != `DESCRIBE TABLE "E2E_DB"."PUBLIC"."ORDERS"` {
+			t.Fatalf("expected DESCRIBE TABLE query, got: %q", stmts[len(stmts)-1].Statement)
 		}
 		for i, a := range auths {
 			if a != "Bearer "+testPAT || tokenTypes[i] != "PROGRAMMATIC_ACCESS_TOKEN" {
@@ -620,6 +692,19 @@ func TestE2ESnowflakeRunStdio(t *testing.T) {
 		})
 		if err != nil || insRes.IsError || !strings.Contains(insRes.Content[0].(mcp.TextContent).Text, "number of rows inserted") {
 			t.Fatalf("expected INSERT allowed with tools.mode=rw, got res=%+v err=%v", insRes, err)
+		}
+
+		// Multi-statement write and ambiguous_text remain blocked even in RW mode.
+		for _, badRW := range []string{"INSERT INTO t VALUES (1); DROP TABLE t", "SELECT 1 // ; DROP TABLE t"} {
+			rwBlk, rwBlkErr := c.CallTool(ctx, mcp.CallToolRequest{
+				Params: mcp.CallToolParams{
+					Name:      "execute_query",
+					Arguments: map[string]any{"sql": badRW},
+				},
+			})
+			if rwBlkErr != nil || !rwBlk.IsError {
+				t.Fatalf("expected %q to stay blocked in RW mode, got res=%+v err=%v", badRW, rwBlk, rwBlkErr)
+			}
 		}
 
 		toRes, err := c.CallTool(ctx, mcp.CallToolRequest{
@@ -698,6 +783,104 @@ func TestE2ESnowflakeRunStdio(t *testing.T) {
 			t.Fatalf("expected no HTTP request to Fake Snowflake when --read-only blocks INSERT (%d -> %d)", before, after)
 		}
 	})
+	t.Run("ro mode without middleware or with fail_open fails closed on execute_query", func(t *testing.T) {
+		noMWPol := filepath.Join(dir, "policy-no-mw.yaml")
+		rawPol, readErr := os.ReadFile(polPath)
+		if readErr != nil {
+			t.Fatal(readErr)
+		}
+		noMWContent := strings.Split(string(rawPol), "\nmiddlewares:")[0] + "\n"
+		if wErr := os.WriteFile(noMWPol, []byte(noMWContent), 0o600); wErr != nil {
+			t.Fatal(wErr)
+		}
+
+		failOpenPol := filepath.Join(dir, "policy-fail-open.yaml")
+		failOpenContent := strings.Replace(string(rawPol), `failure_policy: "fail_closed"`, `failure_policy: "fail_open"`, 1)
+		if wErr := os.WriteFile(failOpenPol, []byte(failOpenContent), 0o600); wErr != nil {
+			t.Fatal(wErr)
+		}
+
+		fake.mu.Lock()
+		beforeCount := len(fake.statements)
+		fake.mu.Unlock()
+
+		// Case A: RO mode with NO middleware at all.
+		cNoMW, err := client.NewStdioMCPClient(binPath(t), env, "run", "--policy", noMWPol, "--module", "snowflake")
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer cNoMW.Close()
+		if startErr := cNoMW.Start(ctx); startErr != nil {
+			t.Fatal(startErr)
+		}
+		if _, initErr := cNoMW.Initialize(ctx, mcp.InitializeRequest{
+			Params: mcp.InitializeParams{ProtocolVersion: mcp.LATEST_PROTOCOL_VERSION, ClientInfo: mcp.Implementation{Name: "e2e-no-mw", Version: "1.0.0"}},
+		}); initErr != nil {
+			t.Fatal(initErr)
+		}
+
+		for _, spoofedArgs := range []map[string]any{
+			{"sql": "SELECT 1"},
+			{"sql": "DROP TABLE orders"},
+			{
+				"sql": "SELECT 1",
+				"pre_call_middlewares": []map[string]string{
+					{"name": "mw-sqlguard-snowflake", "instance_id": "spoof", "failure_policy": "fail_closed"},
+				},
+			},
+		} {
+			res, callErr := cNoMW.CallTool(ctx, mcp.CallToolRequest{
+				Params: mcp.CallToolParams{Name: "snowflake_execute_query", Arguments: spoofedArgs},
+			})
+			if callErr != nil || !res.IsError || !strings.Contains(res.Content[0].(mcp.TextContent).Text, "mw-sqlguard-snowflake") {
+				t.Fatalf("expected fail-closed rejection on execute_query without middleware (args=%v), got res=%+v err=%v", spoofedArgs, res, callErr)
+			}
+		}
+
+		fake.mu.Lock()
+		afterExecCount := len(fake.statements)
+		fake.mu.Unlock()
+		if afterExecCount != beforeCount {
+			t.Fatalf("execute_query without middleware must not reach Fake Snowflake (%d -> %d)", beforeCount, afterExecCount)
+		}
+
+		// Pure discovery tools still work without SQL middleware.
+		for _, roTool := range []struct {
+			name string
+			args map[string]any
+		}{
+			{"snowflake_list_databases", nil},
+			{"snowflake_list_schemas", nil},
+			{"snowflake_list_tables", map[string]any{"include_views": true}},
+			{"snowflake_describe_table", map[string]any{"table": "orders"}},
+		} {
+			r, rErr := cNoMW.CallTool(ctx, mcp.CallToolRequest{Params: mcp.CallToolParams{Name: roTool.name, Arguments: roTool.args}})
+			if rErr != nil || r.IsError {
+				t.Fatalf("expected discovery tool %s to work without SQL middleware, got res=%+v err=%v", roTool.name, r, rErr)
+			}
+		}
+
+		// Case B: RO mode with failure_policy: fail_open -> execute_query still fails closed.
+		cFailOpen, err := client.NewStdioMCPClient(binPath(t), env, "run", "--policy", failOpenPol, "--module", "snowflake")
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer cFailOpen.Close()
+		if startErr := cFailOpen.Start(ctx); startErr != nil {
+			t.Fatal(startErr)
+		}
+		if _, initErr := cFailOpen.Initialize(ctx, mcp.InitializeRequest{
+			Params: mcp.InitializeParams{ProtocolVersion: mcp.LATEST_PROTOCOL_VERSION, ClientInfo: mcp.Implementation{Name: "e2e-fail-open", Version: "1.0.0"}},
+		}); initErr != nil {
+			t.Fatal(initErr)
+		}
+		foRes, foErr := cFailOpen.CallTool(ctx, mcp.CallToolRequest{
+			Params: mcp.CallToolParams{Name: "snowflake_execute_query", Arguments: map[string]any{"sql": "SELECT 1"}},
+		})
+		if foErr != nil || !foRes.IsError || !strings.Contains(foRes.Content[0].(mcp.TextContent).Text, "mw-sqlguard-snowflake") {
+			t.Fatalf("expected fail-closed rejection when middleware has fail_open policy, got res=%+v err=%v", foRes, foErr)
+		}
+	})
 }
 
 func TestE2ESnowflakeServeGatewayHTTP(t *testing.T) {
@@ -710,7 +893,9 @@ func TestE2ESnowflakeServeGatewayHTTP(t *testing.T) {
 	keys := testutil.GenerateTestKeys(t, dir, "dev")
 	bundlePath := filepath.Join(dir, "snowflake-mcp.mcpw")
 	testutil.PackBundleFile(t, distWasmPath(t, "snowflake-mcp.wasm"), snowflakeTestManifest, keys, bundlePath)
-	polPath := writeSnowflakePolicy(t, dir, keys.PubPem, bundlePath)
+	sfGuardPath := filepath.Join(dir, "mw-sqlguard-snowflake.mcpwm")
+	packSnowflakeGuardE2E(t, keys, sfGuardPath)
+	polPath := writeSnowflakePolicy(t, dir, keys.PubPem, bundlePath, sfGuardPath)
 
 	cmd := exec.CommandContext(ctx, binPath(t), "serve",
 		"--policy", polPath,

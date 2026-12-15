@@ -90,9 +90,10 @@ func formatProp() guest.PropertySchema {
 func registerTools(s *guest.Server, app *snowflakeApp) {
 	s.AddTool(guest.ToolSpec{
 		Name:           "execute_query",
-		Description:    "Execute a single Snowflake SQL query (read-only by default unless query:write scope is granted) and return formatted rows.",
+		Description:    "Execute a single Snowflake SQL query (read-only by default via mw-sqlguard-snowflake middleware in policy.yaml unless query:write scope is granted) and return formatted rows.",
 		Scopes:         []string{"query:read"},
 		OptionalScopes: []string{"query:write"},
+		Tags:           []string{"sql", "sql:snowflake"},
 		Annotations:    &guest.ToolAnnotations{DestructiveHint: new(true)},
 		InputSchema: guest.ObjectSchema(map[string]guest.PropertySchema{
 			"sql":      guest.StringProp("SQL statement to execute", true),
@@ -161,9 +162,8 @@ func (a *snowflakeApp) handleExecuteQuery(req guest.CallRequest) guest.CallToolR
 	if err != nil {
 		return guest.ErrorResult(err.Error())
 	}
-	readOnly := !req.HasScope("query:write")
-	if valErr := validateSQL(sql, readOnly); valErr != nil {
-		return guest.ErrorResult(valErr.Error())
+	if !req.HasScope("query:write") && !req.HasFailClosedPreCallMiddleware("mw-sqlguard-snowflake") {
+		return guest.ErrorResult("read-only mode requires an active fail-closed pre_call SQL guard middleware (mw-sqlguard-snowflake) in policy.yaml, or grant query:write scope")
 	}
 
 	db, _ := req.String("database")

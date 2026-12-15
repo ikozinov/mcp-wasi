@@ -356,23 +356,43 @@ func applyFilterPatches(
 	return out
 }
 
+type preCallMiddlewaresCtxKey struct{}
+
+// PreCallMiddlewaresFromContext returns the host-verified pre_call middlewares that
+// succeeded and allowed the current tool call inside Engine.ExecuteCall.
+func PreCallMiddlewaresFromContext(ctx context.Context) []abi.AppliedMiddleware {
+	if ctx == nil {
+		return nil
+	}
+	v, _ := ctx.Value(preCallMiddlewaresCtxKey{}).([]abi.AppliedMiddleware)
+	return slices.Clone(v)
+}
+
+func withPreCallMiddlewares(ctx context.Context, applied []abi.AppliedMiddleware) context.Context {
+	if len(applied) == 0 {
+		return ctx
+	}
+	return context.WithValue(ctx, preCallMiddlewaresCtxKey{}, slices.Clone(applied))
+}
+
 type callExecutionState struct {
-	callID       string
-	sid          string
-	store        *StateStore
-	req          CallRequest
-	toolInfo     policy.MatchToolInfo
-	currentArgs  json.RawMessage
-	entered      []pipelineStep
-	fingerprints []StepFingerprint
-	auditTags    map[string]string
-	hints        abi.MWHints
-	hasHints     bool
-	resp         abi.CallToolResponse
-	callOrigin   string
-	durationMS   int64
-	shortCircuit bool
-	cacheKey     string
+	callID         string
+	sid            string
+	store          *StateStore
+	req            CallRequest
+	toolInfo       policy.MatchToolInfo
+	currentArgs    json.RawMessage
+	entered        []pipelineStep
+	appliedPreCall []abi.AppliedMiddleware
+	fingerprints   []StepFingerprint
+	auditTags      map[string]string
+	hints          abi.MWHints
+	hasHints       bool
+	resp           abi.CallToolResponse
+	callOrigin     string
+	durationMS     int64
+	shortCircuit   bool
+	cacheKey       string
 }
 
 // ExecuteCall runs the full Onion Pipeline (pre_call -> cache/tool -> post_call unwind -> hints/audit).
@@ -526,6 +546,11 @@ func (e *Engine) applyPreCallVerdict(
 			st.currentArgs = canonicalJSON(verdict.MutatedArgs)
 		}
 		st.entered = append(st.entered, step)
+		st.appliedPreCall = append(st.appliedPreCall, abi.AppliedMiddleware{
+			Name:          step.mw.Name(),
+			InstanceID:    step.pol.EffectiveInstanceID,
+			FailurePolicy: step.pol.EffectiveFailurePolicy,
+		})
 		return false
 
 	case abi.MWActionDeny:
@@ -559,6 +584,11 @@ func (e *Engine) applyPreCallVerdict(
 				st.currentArgs = canonicalJSON(verdict.MutatedArgs)
 			}
 			st.entered = append(st.entered, step)
+			st.appliedPreCall = append(st.appliedPreCall, abi.AppliedMiddleware{
+				Name:          step.mw.Name(),
+				InstanceID:    step.pol.EffectiveInstanceID,
+				FailurePolicy: step.pol.EffectiveFailurePolicy,
+			})
 			return false
 		}
 		st.resp, st.callOrigin = approvalFailureResponse(dec, appErr)
@@ -590,7 +620,8 @@ func (e *Engine) invokeToolOrCache(ctx context.Context, st *callExecutionState, 
 	}
 
 	start := time.Now()
-	resp, err := invoker(ctx, st.currentArgs)
+	toolCtx := withPreCallMiddlewares(ctx, st.appliedPreCall)
+	resp, err := invoker(toolCtx, st.currentArgs)
 	st.durationMS = time.Since(start).Milliseconds()
 	st.callOrigin = abi.MWOriginTool
 	if err != nil {

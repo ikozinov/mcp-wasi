@@ -197,7 +197,7 @@ modules:
       call_timeout: "60s"
       max_http_response_mb: 32
 
-# Optional Middleware Subsystem configuration (context, defaults.middleware, middlewares, pipeline)
+# Middleware Subsystem configuration (context, defaults.middleware, middlewares, pipeline)
 # context:
 #   defaults:
 #     tenant_id: "local"
@@ -226,27 +226,69 @@ modules:
 #     recycle_memory_mb: 32
 #     call_timeout: "500ms"
 #     drain_timeout: "10s"
-#
-# middlewares:
-#   kill_switch:
-#     builtin: "kill_switch"
-#     failure_policy: "fail_closed"
-#     config:
-#       read_only: false
-#   dry_run:
-#     bundle: "../dist/mw-dry-run.mcpwm"
-#     failure_policy: "fail_closed"
-#     config:
-#       enabled: true
-#       prefix: "[DRY-RUN] "
-#
-# pipeline:
-#   - middleware: "kill_switch"
-#     instance_id: "global_kill_switch"
-#     match:
-#       scopes: ["*:write", "*:delete", "admin"]
-#   - middleware: "dry_run"
-#     instance_id: "confl_dry_run"
-#     match:
-#       modules: ["confluence"]
-#       scopes: ["*:write", "*:delete"]
+
+middlewares:
+  sqlguard_snowflake:
+    bundle: "../dist/mw-sqlguard-snowflake.mcpwm"
+    failure_policy: "fail_closed"
+    limits:
+      max_memory_mb: 128
+      recycle_memory_mb: 64
+      call_timeout: "500ms"
+  # sqlguard_pg:
+  #   bundle: "../dist/mw-sqlguard-pg.mcpwm"
+  #   failure_policy: "fail_closed"
+  #   limits:
+  #     max_memory_mb: 128
+  #     recycle_memory_mb: 64
+  #     call_timeout: "500ms"
+  #   config:
+  #     arg_paths: ["sql", "query"]
+  #     on_write: "require_approval" # or "deny" | "allow_if_scope"
+  # sqlguard_mongo:
+  #   bundle: "../dist/mw-sqlguard-mongo.mcpwm"
+  #   failure_policy: "fail_closed"
+  #   limits:
+  #     max_memory_mb: 64
+  #     recycle_memory_mb: 32
+  #     call_timeout: "500ms"
+  #   config:
+  #     on_write: "deny"
+  # kill_switch:
+  #   builtin: "kill_switch"
+  #   failure_policy: "fail_closed"
+  #   config:
+  #     read_only: false
+  # dry_run:
+  #   bundle: "../dist/mw-dry-run.mcpwm"
+  #   failure_policy: "fail_closed"
+  #   config:
+  #     enabled: true
+  #     prefix: "[DRY-RUN] "
+
+pipeline:
+  - middleware: "sqlguard_snowflake"
+    instance_id: "snowflake_sql_guard"
+    match:
+      tags: ["sql:snowflake"]
+    config:
+      arg_paths: ["sql"]
+      on_write: "allow_if_scope"
+      write_scopes: ["query:write"]
+  # - middleware: "sqlguard_pg"
+  #   instance_id: "postgres_sql_guard"
+  #   match:
+  #     tags: ["sql:postgres"]
+  # - middleware: "sqlguard_mongo"
+  #   instance_id: "mongo_query_guard"
+  #   match:
+  #     tags: ["db:mongo"]
+  # - middleware: "kill_switch"
+  #   instance_id: "global_kill_switch"
+  #   match:
+  #     scopes: ["*:write", "*:delete", "admin"]
+  # - middleware: "dry_run"
+  #   instance_id: "confl_dry_run"
+  #   match:
+  #     modules: ["confluence"]
+  #     scopes: ["*:write", "*:delete"]

@@ -78,3 +78,45 @@ func TestServerGrantedScopesAndFallback(t *testing.T) {
 		t.Fatalf("unexpected explicit call scopes: %v (hasWrite=%v)", gotCallScopes, gotHasWrite)
 	}
 }
+
+func TestCallRequest_HasFailClosedPreCallMiddleware(t *testing.T) {
+	t.Parallel()
+
+	req := CallRequest{
+		PreCallMiddlewares: []AppliedMiddleware{
+			{Name: "mw-dry-run", InstanceID: "dr1", FailurePolicy: "fail_open"},
+			{Name: "mw-sqlguard-snowflake", InstanceID: "sg1", FailurePolicy: "fail_closed"},
+			{Name: "mw-approval", InstanceID: "ap1", FailurePolicy: "require_approval"},
+		},
+	}
+
+	if req.HasFailClosedPreCallMiddleware("mw-dry-run") {
+		t.Fatal("fail_open middleware must not satisfy HasFailClosedPreCallMiddleware")
+	}
+	if !req.HasFailClosedPreCallMiddleware("mw-sqlguard-snowflake") {
+		t.Fatal("expected fail_closed mw-sqlguard-snowflake to return true")
+	}
+	if !req.HasFailClosedPreCallMiddleware("mw-approval") {
+		t.Fatal("expected require_approval mw-approval to return true")
+	}
+	if !req.HasFailClosedPreCallMiddleware("") {
+		t.Fatal("expected empty name to match any fail-closed/require_approval middleware")
+	}
+	if req.HasFailClosedPreCallMiddleware("other-mw") {
+		t.Fatal("unexpected match for absent middleware name")
+	}
+
+	s := NewServer("test-mod", "1.0.0")
+	var got []AppliedMiddleware
+	s.AddTool(ToolSpec{Name: "exec", Scopes: []string{"query:read"}}, func(r CallRequest) CallToolResponse {
+		got = r.PreCallMiddlewares
+		return TextResult("ok")
+	})
+	resp := s.CallTool(abi.CallToolRequest{
+		Name:               "exec",
+		PreCallMiddlewares: []AppliedMiddleware{{Name: "mw-sqlguard-snowflake", InstanceID: "sg1", FailurePolicy: "fail_closed"}},
+	})
+	if resp.IsError || len(got) != 1 || got[0].Name != "mw-sqlguard-snowflake" {
+		t.Fatalf("unexpected CallTool PreCallMiddlewares propagation: resp=%+v got=%+v", resp, got)
+	}
+}

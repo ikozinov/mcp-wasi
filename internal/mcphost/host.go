@@ -557,8 +557,9 @@ func (h *Host) makeToolHandler(slot *updater.ModuleSlot, moduleID, exposedName, 
 			Meta:            callMeta,
 		}, func(callCtx context.Context, finalArgs json.RawMessage) (abi.CallToolResponse, error) {
 			return slot.CallTool(callCtx, abi.CallToolRequest{
-				Name:      rawToolName,
-				Arguments: finalArgs,
+				Name:               rawToolName,
+				Arguments:          finalArgs,
+				PreCallMiddlewares: middleware.PreCallMiddlewaresFromContext(callCtx),
 			})
 		})
 

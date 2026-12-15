@@ -474,6 +474,7 @@ func (s *ModuleSlot) CallTool(ctx context.Context, req abi.CallToolRequest) (abi
 	}
 
 	req.GrantedScopes = slices.Clone(decision.EffectiveScopes)
+	req.PreCallMiddlewares = slices.Clone(req.PreCallMiddlewares)
 	return rev.Module.CallTool(ctx, req)
 }
 

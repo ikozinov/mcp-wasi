@@ -52,6 +52,10 @@ func newKillSwitchMiddleware(instanceID string, rawCfg json.RawMessage) (*killSw
 	}, nil
 }
 
+func (k *killSwitchMiddleware) Name() string {
+	return "builtin:" + policy.BuiltinKillSwitch
+}
+
 func (k *killSwitchMiddleware) InstanceID() string {
 	return k.instanceID
 }

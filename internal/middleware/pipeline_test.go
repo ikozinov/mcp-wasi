@@ -527,4 +527,61 @@ pipeline:
 		// Suppress unused os import warning check if needed.
 		_ = os.ErrNotExist
 	})
+
+	t.Run("PreCallMiddlewares attestation forwards signed names and excludes failed fail_open steps", func(t *testing.T) {
+		goodBundle := filepath.Join(dir, "attest-good.mcpwm")
+		badBundle := filepath.Join(dir, "attest-bad.mcpwm")
+		packMiddlewareFile(t, wasmPath, mwMan, `{"mode":"passthrough"}`, keys, goodBundle)
+		packMiddlewareFile(t, wasmPath, mwMan, `{"fail_init":true}`, keys, badBundle)
+
+		pol := parseTestPolicy(t, keys.PubPem, `
+middlewares:
+  ks:
+    builtin: "kill_switch"
+    failure_policy: "fail_closed"
+  good_evil:
+    bundle: `+jsonString(goodBundle)+`
+    failure_policy: "fail_closed"
+  flaky_evil:
+    bundle: `+jsonString(badBundle)+`
+    failure_policy: "fail_open"
+pipeline:
+  - middleware: "ks"
+    instance_id: "ks_step"
+  - middleware: "good_evil"
+    instance_id: "good_step"
+  - middleware: "flaky_evil"
+    instance_id: "flaky_step"
+`)
+		eng, err := middleware.NewEngine(ctx, middleware.EngineConfig{Policy: pol})
+		if err != nil {
+			t.Fatalf("NewEngine: %v", err)
+		}
+		defer func() { _ = eng.Close(ctx) }()
+
+		var seen []abi.AppliedMiddleware
+		res := eng.ExecuteCall(ctx, middleware.CallRequest{
+			SessionID:       "s-attest",
+			ModuleID:        "snowflake",
+			Tool:            "snowflake_execute_query",
+			RawTool:         "execute_query",
+			EffectiveScopes: []string{"query:read"},
+			Args:            json.RawMessage(`{"sql":"SELECT 1"}`),
+		}, func(callCtx context.Context, _ json.RawMessage) (abi.CallToolResponse, error) {
+			seen = middleware.PreCallMiddlewaresFromContext(callCtx)
+			return abi.CallToolResponse{Content: []abi.ContentBlock{{Type: "text", Text: "ok"}}}, nil
+		})
+		if res.Response.IsError {
+			t.Fatalf("unexpected error: %+v", res)
+		}
+		if len(seen) != 2 {
+			t.Fatalf("expected exactly 2 applied pre_call middlewares (excluding failed fail_open), got: %+v", seen)
+		}
+		if seen[0].Name != "builtin:kill_switch" || seen[0].InstanceID != "ks_step" || seen[0].FailurePolicy != "fail_closed" {
+			t.Fatalf("unexpected first AppliedMiddleware: %+v", seen[0])
+		}
+		if seen[1].Name != "evil-mw" || seen[1].InstanceID != "good_step" || seen[1].FailurePolicy != "fail_closed" {
+			t.Fatalf("unexpected second AppliedMiddleware: %+v", seen[1])
+		}
+	})
 }

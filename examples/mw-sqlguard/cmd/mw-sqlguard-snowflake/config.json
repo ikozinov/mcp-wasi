@@ -1,0 +1,20 @@
+{
+  "arg_paths": ["sql", "query", "statement"],
+  "on_write": "deny",
+  "write_scopes": [],
+  "allow_multi_read": false,
+  "allow_multi_write": false,
+  "allow_explain_analyze": true,
+  "template_guard": "strict",
+  "limits": {
+    "max_query_bytes": 262144,
+    "max_paren_depth": 500,
+    "max_ast_depth": 128,
+    "max_ast_nodes": 50000,
+    "max_nested_sql_depth": 3
+  },
+  "extra_write_functions": [],
+  "extra_server_functions": [],
+  "extra_nested_sql_functions": {},
+  "allow_functions": []
+}

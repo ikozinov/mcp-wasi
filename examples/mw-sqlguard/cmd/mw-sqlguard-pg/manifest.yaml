@@ -1,0 +1,16 @@
+schema_version: "1"
+kind: "middleware"
+name: "mw-sqlguard-pg"
+version: "1.0.0"
+abi_version: 1
+wasm_sha256: ""
+built_at: ""
+
+middleware:
+  hooks:
+    - "pre_call"
+  default_failure_policy: "fail_closed"
+
+capabilities:
+  resources:
+    recommended_memory_mb: 128

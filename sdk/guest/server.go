@@ -30,6 +30,7 @@ type (
 	ResourceContent      = abi.ResourceContent
 	HTTPRequest          = abi.HTTPRequest
 	HTTPResponse         = abi.HTTPResponse
+	AppliedMiddleware    = abi.AppliedMiddleware
 )
 
 // ToolHandler handles a single tool invocation.
@@ -43,15 +44,31 @@ type InitHandler func(config map[string]string) error
 
 // CallRequest wraps a tool invocation's arguments with typed extraction helpers.
 type CallRequest struct {
-	Name          string
-	Raw           json.RawMessage
-	GrantedScopes []string
-	args          map[string]any
+	Name               string
+	Raw                json.RawMessage
+	GrantedScopes      []string
+	PreCallMiddlewares []AppliedMiddleware
+	args               map[string]any
 }
 
 // HasScope reports whether scope was granted by the host for this tool call.
 func (r *CallRequest) HasScope(scope string) bool {
 	return slices.Contains(r.GrantedScopes, scope)
+}
+
+// HasFailClosedPreCallMiddleware reports whether a host-verified pre_call middleware
+// with a non-fail_open policy ran without error before this tool call.
+// If name is empty, any matching fail-closed pre_call middleware satisfies the check.
+func (r *CallRequest) HasFailClosedPreCallMiddleware(name string) bool {
+	for _, mw := range r.PreCallMiddlewares {
+		if mw.FailurePolicy != "fail_closed" && mw.FailurePolicy != "require_approval" {
+			continue
+		}
+		if name == "" || mw.Name == name {
+			return true
+		}
+	}
+	return false
 }
 
 // ParseArgs decodes the JSON object arguments into a map if not already parsed.
@@ -428,9 +445,10 @@ func (s *Server) CallTool(req abi.CallToolRequest) abi.CallToolResponse {
 		granted = s.GrantedScopes()
 	}
 	return s.tools[idx].handler(CallRequest{
-		Name:          req.Name,
-		Raw:           req.Arguments,
-		GrantedScopes: granted,
+		Name:               req.Name,
+		Raw:                req.Arguments,
+		GrantedScopes:      granted,
+		PreCallMiddlewares: slices.Clone(req.PreCallMiddlewares),
 	})
 }
 

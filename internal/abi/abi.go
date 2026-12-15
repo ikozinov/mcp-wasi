@@ -95,11 +95,20 @@ type InitResponse struct {
 	Error string `json:"error,omitempty"`
 }
 
+// AppliedMiddleware describes a host-verified middleware step that executed pre_call
+// without error and allowed the tool call to proceed.
+type AppliedMiddleware struct {
+	Name          string `json:"name"`
+	InstanceID    string `json:"instance_id"`
+	FailurePolicy string `json:"failure_policy,omitempty"`
+}
+
 // CallToolRequest is passed to mcp_call_tool.
 type CallToolRequest struct {
-	Name          string          `json:"name"`
-	Arguments     json.RawMessage `json:"arguments,omitempty"`
-	GrantedScopes []string        `json:"granted_scopes,omitempty"`
+	Name               string              `json:"name"`
+	Arguments          json.RawMessage     `json:"arguments,omitempty"`
+	GrantedScopes      []string            `json:"granted_scopes,omitempty"`
+	PreCallMiddlewares []AppliedMiddleware `json:"pre_call_middlewares,omitempty"`
 }
 
 // ContentBlock represents an output item in CallToolResponse.

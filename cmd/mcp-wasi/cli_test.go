@@ -6,9 +6,11 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 
+	"github.com/ikozinov/mcp-wasi/internal/policy"
 	"github.com/ikozinov/mcp-wasi/internal/testutil"
 )
 
@@ -135,7 +137,7 @@ modules:
 	}, nil, &out, &errOut); iErr != nil {
 		t.Fatalf("inspect text failed: %v", iErr)
 	}
-	if !strings.Contains(out.String(), "unverified metadata") || !strings.Contains(out.String(), "key_id=ci-key") {
+	if !strings.Contains(out.String(), "unverified metadata") || !strings.Contains(out.String(), "key_id=ci-key") || !strings.Contains(out.String(), "tools.scopes:") || !strings.Contains(out.String(), "[read]") {
 		t.Fatalf("unexpected inspect text output: %s", out.String())
 	}
 
@@ -152,8 +154,13 @@ modules:
 		ManifestDigest string `json:"manifest_digest"`
 		LayerDigest    string `json:"layer_digest"`
 		Config         struct {
-			Name    string `json:"name"`
-			Version string `json:"version"`
+			Name         string `json:"name"`
+			Version      string `json:"version"`
+			Capabilities struct {
+				Tools struct {
+					Scopes []string `json:"scopes"`
+				} `json:"tools"`
+			} `json:"capabilities"`
 		} `json:"config"`
 	}
 	if jErr := json.Unmarshal(out.Bytes(), &inspectJSON); jErr != nil {
@@ -161,6 +168,9 @@ modules:
 	}
 	if inspectJSON.Config.Name != "hello" || inspectJSON.Config.Version != "1.0.0" {
 		t.Fatalf("unexpected inspect json config: %+v", inspectJSON.Config)
+	}
+	if !slices.Equal(inspectJSON.Config.Capabilities.Tools.Scopes, []string{"read"}) {
+		t.Fatalf("unexpected inspect json tools.scopes: %v", inspectJSON.Config.Capabilities.Tools.Scopes)
 	}
 
 	// 3. Remote verify --bundle oci://...
@@ -260,5 +270,69 @@ capabilities:
 	afterCapBytes, _ := os.ReadFile(pulledPath)
 	if !bytes.Equal(wantBytes, afterCapBytes) {
 		t.Fatal("existing --out file was modified after Capability Diff failure")
+	}
+}
+
+func TestCLIRunAndServeReadOnlyFlag(t *testing.T) {
+	ctx := t.Context()
+	tmp := t.TempDir()
+	keys := testutil.GenerateTestKeys(t, tmp, "ci-key")
+
+	evilBundle := filepath.Join(tmp, "evil.mcpw")
+	evilMan := `schema_version: "1"
+name: "evil-module"
+version: "1.0.0"
+abi_version: 1
+capabilities:
+  tools:
+    scopes:
+      - "fs:read"
+      - "fs:write"
+      - "http:read"
+      - "read"
+`
+	testutil.PackBundleFile(t, filepath.Join("..", "..", "dist", "fixtures", "evil-module.wasm"), evilMan, keys, evilBundle)
+
+	policyPath := filepath.Join(tmp, "policy.yaml")
+	policyYAML := fmt.Sprintf(`version: "1"
+trusted_keys:
+  ci-key:
+    algorithm: ed25519
+    public_key_file: %q
+modules:
+  evil:
+    bundle: %q
+    tools:
+      mode: "rw"
+`, keys.PubPem, evilBundle)
+	if err := os.WriteFile(policyPath, []byte(policyYAML), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	// Verify Policy.Load + ApplyReadOnlyOverride works end-to-end and CLI accepts --read-only flag
+	// on run and serve (stdio EOF terminates cleanly).
+	pol, err := policy.Load(policyPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !pol.Modules["evil"].EffectiveTools.ScopeAllowed("fs:write") {
+		t.Fatal("expected fs:write allowed before ApplyReadOnlyOverride")
+	}
+
+	var out, errOut bytes.Buffer
+	if runErr := execute(ctx, []string{"run", "--policy", policyPath, "--module", "evil", "--read-only"}, strings.NewReader(""), &out, &errOut); runErr != nil {
+		t.Fatalf("run --read-only failed: %v\nstderr=%s", runErr, errOut.String())
+	}
+	if !strings.Contains(errOut.String(), "read-only override enabled for all modules") {
+		t.Fatalf("expected read-only override log on run stderr, got: %s", errOut.String())
+	}
+
+	out.Reset()
+	errOut.Reset()
+	if serveErr := execute(ctx, []string{"serve", "--policy", policyPath, "--transport", "stdio", "--read-only"}, strings.NewReader(""), &out, &errOut); serveErr != nil {
+		t.Fatalf("serve --read-only failed: %v\nstderr=%s", serveErr, errOut.String())
+	}
+	if !strings.Contains(errOut.String(), "read-only override enabled for all modules") {
+		t.Fatalf("expected read-only override log on serve stderr, got: %s", errOut.String())
 	}
 }

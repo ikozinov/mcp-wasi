@@ -53,12 +53,13 @@ type Host struct {
 	logger    *slog.Logger
 	mcpServer *server.MCPServer
 
-	slots    []managedSlot
-	mu       sync.RWMutex
-	prefixes map[string]string
-	descs    map[string]abi.DescribeResponse
-	syncMu   sync.Mutex
-	closing  bool
+	slots      []managedSlot
+	mu         sync.RWMutex
+	prefixes   map[string]string
+	descs      map[string]abi.DescribeResponse
+	toolScopes map[string]map[string][]string
+	syncMu     sync.Mutex
+	closing    bool
 }
 
 // NewHost initializes module slots from Policy (fail-closed) and builds the MCPServer.
@@ -82,10 +83,11 @@ func NewHost(ctx context.Context, cfg Config) (*Host, error) {
 	}
 
 	h := &Host{
-		mode:     cfg.Mode,
-		logger:   logger,
-		prefixes: make(map[string]string, len(moduleIDs)),
-		descs:    make(map[string]abi.DescribeResponse, len(moduleIDs)),
+		mode:       cfg.Mode,
+		logger:     logger,
+		prefixes:   make(map[string]string, len(moduleIDs)),
+		descs:      make(map[string]abi.DescribeResponse, len(moduleIDs)),
+		toolScopes: make(map[string]map[string][]string, len(moduleIDs)),
 	}
 	for _, id := range moduleIDs {
 		h.prefixes[id] = effectivePrefix(cfg.Mode, id, cfg.Policy.Modules[id].ToolPrefix)
@@ -144,9 +146,10 @@ func NewHost(ctx context.Context, cfg Config) (*Host, error) {
 		if loadErr := slot.LoadInitial(ctx); loadErr != nil {
 			return nil, loadErr
 		}
-		desc, _ := slot.CurrentDescribe()
+		desc, scopes, _ := slot.CurrentDescribeWithScopes()
 		h.mu.Lock()
 		h.descs[id] = desc
+		h.toolScopes[id] = scopes
 		h.mu.Unlock()
 
 		h.slots = append(h.slots, managedSlot{
@@ -255,8 +258,28 @@ func (h *Host) ensureAllLatest(ctx context.Context) {
 }
 
 func (h *Host) onSlotToolsChanged(moduleID string, newDesc abi.DescribeResponse) {
+	var slot *updater.ModuleSlot
+	h.mu.RLock()
+	for _, ms := range h.slots {
+		if ms.id == moduleID {
+			slot = ms.slot
+			break
+		}
+	}
+	h.mu.RUnlock()
+
+	desc := newDesc
+	var scopes map[string][]string
+	if slot != nil {
+		if curDesc, curScopes, ok := slot.CurrentDescribeWithScopes(); ok {
+			desc = curDesc
+			scopes = curScopes
+		}
+	}
+
 	h.mu.Lock()
-	h.descs[moduleID] = newDesc
+	h.descs[moduleID] = desc
+	h.toolScopes[moduleID] = scopes
 	h.mu.Unlock()
 	h.syncServerRegistry()
 }
@@ -268,6 +291,8 @@ func (h *Host) syncServerRegistry() {
 	h.mu.RLock()
 	descs := make(map[string]abi.DescribeResponse, len(h.descs))
 	maps.Copy(descs, h.descs)
+	toolScopes := make(map[string]map[string][]string, len(h.toolScopes))
+	maps.Copy(toolScopes, h.toolScopes)
 	slots := make([]managedSlot, len(h.slots))
 	copy(slots, h.slots)
 	h.mu.RUnlock()
@@ -280,6 +305,7 @@ func (h *Host) syncServerRegistry() {
 		if !ok {
 			continue
 		}
+		modScopes := toolScopes[ms.id]
 		for _, tool := range desc.Tools {
 			exposedName := ms.toolPrefix + tool.Name
 			rawName := tool.Name
@@ -290,6 +316,7 @@ func (h *Host) syncServerRegistry() {
 				schema = json.RawMessage(`{"type":"object","properties":{}}`)
 			}
 			mcpTool := mcp.NewToolWithRawSchema(exposedName, tool.Description, schema)
+			mcpTool.Annotations = deriveMCPAnnotations(tool, modScopes[rawName])
 			serverTools = append(serverTools, server.ServerTool{
 				Tool:    mcpTool,
 				Handler: h.makeToolHandler(slotRef, rawName),
@@ -314,6 +341,49 @@ func (h *Host) syncServerRegistry() {
 
 	h.mcpServer.SetTools(serverTools...)
 	h.mcpServer.SetResourceTemplates(serverTemplates...)
+}
+
+func deriveMCPAnnotations(tool abi.ToolSpec, effectiveScopes []string) mcp.ToolAnnotation {
+	allRead := len(effectiveScopes) > 0
+	anyDelete := false
+	for _, s := range effectiveScopes {
+		if !abi.IsReadScope(s) {
+			allRead = false
+		}
+		if abi.IsDeleteScope(s) {
+			anyDelete = true
+		}
+	}
+
+	readOnly := allRead
+	if tool.Annotations != nil && tool.Annotations.ReadOnlyHint != nil && !*tool.Annotations.ReadOnlyHint {
+		readOnly = false
+	}
+
+	destructive := false
+	switch {
+	case allRead:
+		destructive = false
+	case anyDelete:
+		destructive = true
+	case tool.Annotations != nil && tool.Annotations.DestructiveHint != nil:
+		destructive = *tool.Annotations.DestructiveHint
+	}
+
+	ann := mcp.ToolAnnotation{
+		ReadOnlyHint:    new(readOnly),
+		DestructiveHint: new(destructive),
+	}
+	if tool.Annotations != nil {
+		ann.Title = tool.Annotations.Title
+		if tool.Annotations.IdempotentHint != nil {
+			ann.IdempotentHint = new(*tool.Annotations.IdempotentHint)
+		}
+		if tool.Annotations.OpenWorldHint != nil {
+			ann.OpenWorldHint = new(*tool.Annotations.OpenWorldHint)
+		}
+	}
+	return ann
 }
 
 func (h *Host) makeToolHandler(slot *updater.ModuleSlot, rawToolName string) server.ToolHandlerFunc {

@@ -44,7 +44,7 @@ func validateSQL(sql string, readOnly bool) error {
 	}
 	if _, ok := allowedReadOnlyKeywords[firstKeyword]; !ok {
 		return fmt.Errorf(
-			"read-only mode is enabled: statement starting with %q is not allowed (set SNOWFLAKE_READ_ONLY=false in policy.yaml to allow write statements)",
+			"read-only mode is enabled: statement starting with %q is not allowed (grant tools.mode: \"rw\" or \"query:write\" scope in policy.yaml to allow write statements)",
 			firstKeyword,
 		)
 	}
@@ -156,7 +156,7 @@ func (s *sqlScanner) consumeToken(ch byte) error {
 		if s.readOnly && s.firstKeyword == "WITH" && s.parenDepth == 0 {
 			if _, banned := forbiddenWithDMLKeywords[word]; banned {
 				return fmt.Errorf(
-					"read-only mode is enabled: statement containing %q inside WITH is not allowed (set SNOWFLAKE_READ_ONLY=false in policy.yaml to allow write statements)",
+					"read-only mode is enabled: statement containing %q inside WITH is not allowed (grant tools.mode: \"rw\" or \"query:write\" scope in policy.yaml to allow write statements)",
 					word,
 				)
 			}

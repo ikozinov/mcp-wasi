@@ -24,18 +24,33 @@ const helloV1Manifest = `schema_version: "1"
 name: "hello"
 version: "1.0.0"
 abi_version: 1
+capabilities:
+  tools:
+    scopes:
+      - "read"
 `
 
 const helloV2Manifest = `schema_version: "1"
 name: "hello"
 version: "2.0.0"
 abi_version: 1
+capabilities:
+  tools:
+    scopes:
+      - "read"
 `
 
 const evilManifest = `schema_version: "1"
 name: "evil-module"
 version: "1.0.0"
 abi_version: 1
+capabilities:
+  tools:
+    scopes:
+      - "fs:read"
+      - "fs:write"
+      - "http:read"
+      - "read"
 `
 
 func binPath(t *testing.T) string {

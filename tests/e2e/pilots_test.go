@@ -44,6 +44,15 @@ capabilities:
       - guest_path: "/uploads"
         mode: "ro"
         optional: true
+  tools:
+    scopes:
+      - "attachments:delete"
+      - "attachments:read"
+      - "attachments:write"
+      - "comments:read"
+      - "comments:write"
+      - "pages:read"
+      - "users:read"
 `
 
 const conflTestManifestV2 = `schema_version: "1"
@@ -66,6 +75,15 @@ capabilities:
       - guest_path: "/uploads"
         mode: "ro"
         optional: true
+  tools:
+    scopes:
+      - "attachments:delete"
+      - "attachments:read"
+      - "attachments:write"
+      - "comments:read"
+      - "comments:write"
+      - "pages:read"
+      - "users:read"
 `
 
 const jiraTestManifest = `schema_version: "1"
@@ -84,6 +102,13 @@ capabilities:
       - "JIRA_HOST"
     optional:
       - "JIRA_ATTACHMENT_MAX_MB"
+  tools:
+    scopes:
+      - "attachments:read"
+      - "fields:read"
+      - "issues:read"
+      - "issues:write"
+      - "users:read"
 `
 
 func distWasmPath(t *testing.T, name string) string {
@@ -195,6 +220,8 @@ modules:
     bundle: %q
     enabled: true
     tool_prefix: ""
+    tools:
+      mode: "rw"
     config:
       CONFLUENCE_URL:
         from_provider: "E2E_CONFLUENCE_URL"

@@ -52,7 +52,6 @@ type Config struct {
 	Database   string
 	Schema     string
 	Role       string
-	ReadOnly   bool
 	TimeoutSec int
 	MaxRows    int
 }

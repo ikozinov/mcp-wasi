@@ -16,6 +16,8 @@ defaults:
   call_timeout: "60s"
   drain_timeout: "30s"
   max_http_response_mb: 32
+  tools:
+    mode: "ro" # "ro" (default) | "rw" | "full"
 
 modules:
   hello:
@@ -30,6 +32,9 @@ modules:
     enabled: true
     # confl-mcp tools already start with confluence_*
     tool_prefix: ""
+    # tools:
+    #   mode: "rw" # or granular: allowed_scopes: ["read", "*:read", "comments:write"]
+    #   denied_scopes: ["*:delete"]
 
     config:
       CONFLUENCE_URL:
@@ -72,6 +77,8 @@ modules:
     bundle: "../dist/jira-mcp.mcpw"
     enabled: true
     tool_prefix: "jira_"
+    # tools:
+    #   mode: "rw" # unlocks jira_create_issue (issues:write)
 
     config:
       JIRA_HOST:
@@ -108,6 +115,8 @@ modules:
     bundle: "../dist/snowflake-mcp.mcpw"
     enabled: true
     tool_prefix: "snowflake_"
+    # tools:
+    #   mode: "rw" # unlocks query:write on snowflake_execute_query (default: ro / sqlguard enforced)
 
     config:
       SNOWFLAKE_ACCOUNT:
@@ -123,9 +132,6 @@ modules:
         optional: true
       SNOWFLAKE_ROLE:
         from_provider: "SNOWFLAKE_ROLE"
-        optional: true
-      SNOWFLAKE_READ_ONLY:
-        value: "true"
         optional: true
       SNOWFLAKE_TIMEOUT_SEC:
         value: "60"

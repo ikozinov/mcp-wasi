@@ -55,8 +55,6 @@ func parseConfig(raw map[string]string) (Config, error) {
 		return Config{}, errors.New("SNOWFLAKE_ACCOUNT is required")
 	}
 
-	readOnly := !strings.EqualFold(strings.TrimSpace(raw["SNOWFLAKE_READ_ONLY"]), "false")
-
 	timeoutSec := parsePositiveOrDefault(raw["SNOWFLAKE_TIMEOUT_SEC"], defaultTimeoutSec)
 	maxRows := parsePositiveOrDefault(raw["SNOWFLAKE_MAX_ROWS"], defaultMaxRows)
 
@@ -66,7 +64,6 @@ func parseConfig(raw map[string]string) (Config, error) {
 		Database:   strings.TrimSpace(raw["SNOWFLAKE_DATABASE"]),
 		Schema:     strings.TrimSpace(raw["SNOWFLAKE_SCHEMA"]),
 		Role:       strings.TrimSpace(raw["SNOWFLAKE_ROLE"]),
-		ReadOnly:   readOnly,
 		TimeoutSec: clampPositiveInt(timeoutSec, defaultTimeoutSec, maxTimeoutSec),
 		MaxRows:    clampPositiveInt(maxRows, defaultMaxRows, maxMaxRows),
 	}, nil
@@ -92,8 +89,11 @@ func formatProp() guest.PropertySchema {
 
 func registerTools(s *guest.Server, app *snowflakeApp) {
 	s.AddTool(guest.ToolSpec{
-		Name:        "execute_query",
-		Description: "Execute a single Snowflake SQL query (read-only by default) and return formatted rows.",
+		Name:           "execute_query",
+		Description:    "Execute a single Snowflake SQL query (read-only by default unless query:write scope is granted) and return formatted rows.",
+		Scopes:         []string{"query:read"},
+		OptionalScopes: []string{"query:write"},
+		Annotations:    &guest.ToolAnnotations{DestructiveHint: new(true)},
 		InputSchema: guest.ObjectSchema(map[string]guest.PropertySchema{
 			"sql":      guest.StringProp("SQL statement to execute", true),
 			"database": guest.StringProp("Optional database override for this query"),
@@ -106,6 +106,7 @@ func registerTools(s *guest.Server, app *snowflakeApp) {
 	s.AddTool(guest.ToolSpec{
 		Name:        "list_databases",
 		Description: "List accessible Snowflake databases (SHOW DATABASES).",
+		Scopes:      []string{"metadata:read"},
 		InputSchema: guest.ObjectSchema(map[string]guest.PropertySchema{
 			"like":     guest.StringProp("Optional SQL LIKE filter pattern (e.g. ANALYTICS%)"),
 			"max_rows": guest.IntProp("Maximum rows to return (default 100, max 1000)"),
@@ -116,6 +117,7 @@ func registerTools(s *guest.Server, app *snowflakeApp) {
 	s.AddTool(guest.ToolSpec{
 		Name:        "list_schemas",
 		Description: "List schemas in a Snowflake database (SHOW SCHEMAS).",
+		Scopes:      []string{"metadata:read"},
 		InputSchema: guest.ObjectSchema(map[string]guest.PropertySchema{
 			"database": guest.StringProp("Target database (defaults to SNOWFLAKE_DATABASE)"),
 			"like":     guest.StringProp("Optional SQL LIKE filter pattern"),
@@ -127,6 +129,7 @@ func registerTools(s *guest.Server, app *snowflakeApp) {
 	s.AddTool(guest.ToolSpec{
 		Name:        "list_tables",
 		Description: "List tables and optionally views in a Snowflake schema or database.",
+		Scopes:      []string{"metadata:read"},
 		InputSchema: guest.ObjectSchema(map[string]guest.PropertySchema{
 			"database":      guest.StringProp("Target database (defaults to SNOWFLAKE_DATABASE)"),
 			"schema":        guest.StringProp("Target schema (defaults to SNOWFLAKE_SCHEMA)"),
@@ -140,6 +143,7 @@ func registerTools(s *guest.Server, app *snowflakeApp) {
 	s.AddTool(guest.ToolSpec{
 		Name:        "describe_table",
 		Description: "Describe columns of a Snowflake table or view (DESCRIBE TABLE).",
+		Scopes:      []string{"metadata:read"},
 		InputSchema: guest.ObjectSchema(map[string]guest.PropertySchema{
 			"table":    guest.StringProp("Table or view name (TABLE, SCHEMA.TABLE, or DB.SCHEMA.TABLE)", true),
 			"database": guest.StringProp("Default database if not specified in table"),
@@ -157,7 +161,8 @@ func (a *snowflakeApp) handleExecuteQuery(req guest.CallRequest) guest.CallToolR
 	if err != nil {
 		return guest.ErrorResult(err.Error())
 	}
-	if valErr := validateSQL(sql, a.cfg.ReadOnly); valErr != nil {
+	readOnly := !req.HasScope("query:write")
+	if valErr := validateSQL(sql, readOnly); valErr != nil {
 		return guest.ErrorResult(valErr.Error())
 	}
 

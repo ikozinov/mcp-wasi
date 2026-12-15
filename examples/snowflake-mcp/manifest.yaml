@@ -19,10 +19,14 @@ capabilities:
       - "SNOWFLAKE_DATABASE"
       - "SNOWFLAKE_SCHEMA"
       - "SNOWFLAKE_ROLE"
-      - "SNOWFLAKE_READ_ONLY"
       - "SNOWFLAKE_TIMEOUT_SEC"
       - "SNOWFLAKE_MAX_ROWS"
   secrets:
     expose_to_guest: []
+  tools:
+    scopes:
+      - "metadata:read"
+      - "query:read"
+      - "query:write"
   resources:
     recommended_memory_mb: 128

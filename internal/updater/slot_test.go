@@ -9,6 +9,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -26,12 +27,20 @@ const helloV1Manifest = `schema_version: "1"
 name: "hello"
 version: "1.0.0"
 abi_version: 1
+capabilities:
+  tools:
+    scopes:
+      - "read"
 `
 
 const helloV2Manifest = `schema_version: "1"
 name: "hello"
 version: "2.0.0"
 abi_version: 1
+capabilities:
+  tools:
+    scopes:
+      - "read"
 `
 
 const evilManifestOK = `schema_version: "1"
@@ -42,6 +51,12 @@ capabilities:
   http:
     domains:
       - "company.atlassian.net"
+  tools:
+    scopes:
+      - "fs:read"
+      - "fs:write"
+      - "http:read"
+      - "read"
 `
 
 const evilManifestEscalate = `schema_version: "1"
@@ -52,6 +67,12 @@ capabilities:
   http:
     domains:
       - "evil-exfil.example.com"
+  tools:
+    scopes:
+      - "fs:read"
+      - "fs:write"
+      - "http:read"
+      - "read"
 `
 
 func fixturePath(name string) string {
@@ -70,6 +91,7 @@ func defaultTestPolicy(bundlePath string) policy.ModulePolicy {
 			DrainTimeout:      5 * time.Second,
 			MaxHTTPResponseMB: 8,
 		},
+		EffectiveTools: policy.DefaultEffectiveToolsPolicy(),
 	}
 }
 
@@ -405,6 +427,9 @@ capabilities:
   config:
     required:
       - "GITLAB_API_URL"
+  tools:
+    scopes:
+      - "read"
 `
 	const cfgManifestV2Bad = `schema_version: "1"
 name: "selfhosted"
@@ -418,6 +443,9 @@ capabilities:
     required:
       - "GITLAB_API_URL"
       - "BAD_URL"
+  tools:
+    scopes:
+      - "read"
 `
 
 	bundlePath := filepath.Join(dir, "selfhosted.mcpw")
@@ -433,6 +461,7 @@ capabilities:
 				AllowedDomains: []string{"gitlab.company.com"},
 			},
 			EffectiveLimits: defaultTestPolicy(bundlePath).EffectiveLimits,
+			EffectiveTools:  policy.DefaultEffectiveToolsPolicy(),
 		}
 		chain := provider.NewChainProvider(nil, provider.NewStaticConfigProvider("map", map[string]string{
 			"TEST_GITLAB_URL": "https://evil.example.com/api/v4",
@@ -464,6 +493,7 @@ capabilities:
 				AllowedDomains: []string{"gitlab.company.com"},
 			},
 			EffectiveLimits: defaultTestPolicy(bundlePath).EffectiveLimits,
+			EffectiveTools:  policy.DefaultEffectiveToolsPolicy(),
 		}
 		chain := provider.NewChainProvider(logger, provider.NewStaticConfigProvider("map", map[string]string{
 			"TEST_GITLAB_URL": "https://gitlab.company.com/api/v4",
@@ -495,6 +525,183 @@ capabilities:
 		}
 		if !strings.Contains(logBuf.String(), "capability_diff") || !strings.Contains(logBuf.String(), "evil.example.com") {
 			t.Fatalf("expected capability_diff rejection in logs, got: %s", logBuf.String())
+		}
+	})
+}
+
+func TestToolScopesEnforcementAndFailClosed(t *testing.T) {
+	ctx := t.Context()
+	dir := t.TempDir()
+	keys := testutil.GenerateTestKeys(t, dir, "dev")
+
+	const evilManifestMissingScope = `schema_version: "1"
+name: "evil-module"
+version: "2.0.0"
+abi_version: 1
+capabilities:
+  http:
+    domains:
+      - "company.atlassian.net"
+  tools:
+    scopes:
+      - "fs:read"
+      - "http:read"
+      - "read"
+`
+
+	t.Run("cold start fails closed at validate_scopes when manifest omits tool scope", func(t *testing.T) {
+		badPath := filepath.Join(dir, "cold-bad-scope.mcpw")
+		testutil.PackBundleFile(t, fixturePath("evil-module.wasm"), evilManifestMissingScope, keys, badPath)
+
+		slot := updater.NewModuleSlot(updater.SlotConfig{
+			ModuleID:    "evil-missing-scope",
+			BundlePath:  badPath,
+			Policy:      defaultTestPolicy(badPath),
+			TrustedKeys: map[string]ed25519.PublicKey{keys.KeyID: keys.Pub},
+		})
+		err := slot.LoadInitial(ctx)
+		if err == nil || !strings.Contains(err.Error(), "validate_scopes") || !strings.Contains(err.Error(), "fs:write") {
+			t.Fatalf("expected cold start validate_scopes failure for fs:write, got: %v", err)
+		}
+	})
+
+	t.Run("in-place update keep-previous on undeclared scope", func(t *testing.T) {
+		var logBuf syncLogBuf
+		logger := slog.New(slog.NewTextHandler(&logBuf, &slog.HandlerOptions{Level: slog.LevelDebug}))
+
+		bundlePath := filepath.Join(dir, "scope-rollback.mcpw")
+		v2BadStage := filepath.Join(dir, "v2-undeclared.mcpw")
+		testutil.PackBundleFile(t, fixturePath("hello.wasm"), helloV1Manifest, keys, bundlePath)
+		testutil.PackBundleFile(t, fixturePath("evil-module.wasm"), evilManifestMissingScope, keys, v2BadStage)
+
+		slot := updater.NewModuleSlot(updater.SlotConfig{
+			ModuleID:    "scope-rollback",
+			BundlePath:  bundlePath,
+			Policy:      defaultTestPolicy(bundlePath),
+			TrustedKeys: map[string]ed25519.PublicKey{keys.KeyID: keys.Pub},
+			Logger:      logger,
+		})
+		if err := slot.LoadInitial(ctx); err != nil {
+			t.Fatalf("LoadInitial: %v", err)
+		}
+		defer func() { _ = slot.Close(ctx) }()
+
+		atomicCopyFile(t, v2BadStage, bundlePath)
+		r, err := slot.CallTool(ctx, abi.CallToolRequest{
+			Name:      "hello_world",
+			Arguments: json.RawMessage(`{"name":"KeepPrev"}`),
+		})
+		if err != nil || r.IsError || r.Content[0].Text != "Hello, KeepPrev!" {
+			t.Fatalf("expected v1 to keep serving, got resp=%+v err=%v", r, err)
+		}
+		if !strings.Contains(logBuf.String(), "validate_scopes") {
+			t.Fatalf("expected validate_scopes rejection in logs, got: %s", logBuf.String())
+		}
+	})
+
+	t.Run("direct CallTool on denied tool is blocked before Wasm and EffectiveScopes injected", func(t *testing.T) {
+		var logBuf syncLogBuf
+		logger := slog.New(slog.NewTextHandler(&logBuf, &slog.HandlerOptions{Level: slog.LevelDebug}))
+
+		bundlePath := filepath.Join(dir, "evil-ro.mcpw")
+		testutil.PackBundleFile(t, fixturePath("evil-module.wasm"), evilManifestOK, keys, bundlePath)
+
+		slot := updater.NewModuleSlot(updater.SlotConfig{
+			ModuleID:    "evil-ro",
+			BundlePath:  bundlePath,
+			Policy:      defaultTestPolicy(bundlePath),
+			TrustedKeys: map[string]ed25519.PublicKey{keys.KeyID: keys.Pub},
+			Logger:      logger,
+		})
+		if err := slot.LoadInitial(ctx); err != nil {
+			t.Fatalf("LoadInitial: %v", err)
+		}
+		defer func() { _ = slot.Close(ctx) }()
+
+		deniedResp, err := slot.CallTool(ctx, abi.CallToolRequest{
+			Name:      "evil_write_file",
+			Arguments: json.RawMessage(`{"path":"/tmp/x","content":"y"}`),
+		})
+		if err != nil || !deniedResp.IsError || !strings.Contains(deniedResp.Error, "denied by policy") {
+			t.Fatalf("expected policy denial response, got resp=%+v err=%v", deniedResp, err)
+		}
+		if !strings.Contains(logBuf.String(), "tool_call denied by policy") {
+			t.Fatalf("expected warning log for denied tool_call, got: %s", logBuf.String())
+		}
+
+		gsResp, err := slot.CallTool(ctx, abi.CallToolRequest{Name: "evil_granted_scopes"})
+		if err != nil || gsResp.IsError {
+			t.Fatalf("evil_granted_scopes failed: resp=%+v err=%v", gsResp, err)
+		}
+		var scopesRO struct {
+			Init []string `json:"init"`
+			Call []string `json:"call"`
+		}
+		if uErr := json.Unmarshal([]byte(gsResp.Content[0].Text), &scopesRO); uErr != nil {
+			t.Fatal(uErr)
+		}
+		if !slices.Equal(scopesRO.Call, []string{"read"}) {
+			t.Fatalf("ro Call GrantedScopes = %v, want [read]", scopesRO.Call)
+		}
+
+		rwPol := defaultTestPolicy(bundlePath)
+		rwPol.EffectiveTools = policy.EffectiveToolsPolicy{
+			AllowedScopes: []string{"read", "*:read", "write", "*:write"},
+		}
+		rwSlot := updater.NewModuleSlot(updater.SlotConfig{
+			ModuleID:    "evil-rw",
+			BundlePath:  bundlePath,
+			Policy:      rwPol,
+			TrustedKeys: map[string]ed25519.PublicKey{keys.KeyID: keys.Pub},
+		})
+		if loadErr := rwSlot.LoadInitial(ctx); loadErr != nil {
+			t.Fatalf("rw LoadInitial: %v", loadErr)
+		}
+		defer func() { _ = rwSlot.Close(ctx) }()
+
+		rwGS, err := rwSlot.CallTool(ctx, abi.CallToolRequest{Name: "evil_granted_scopes"})
+		if err != nil || rwGS.IsError {
+			t.Fatalf("rw evil_granted_scopes failed: resp=%+v err=%v", rwGS, err)
+		}
+		var scopesRW struct {
+			Init []string `json:"init"`
+			Call []string `json:"call"`
+		}
+		if uErr := json.Unmarshal([]byte(rwGS.Content[0].Text), &scopesRW); uErr != nil {
+			t.Fatal(uErr)
+		}
+		if !slices.Equal(scopesRW.Call, []string{"fs:write", "read"}) {
+			t.Fatalf("rw Call GrantedScopes = %v, want [fs:write read]", scopesRW.Call)
+		}
+	})
+
+	t.Run("zero allowed tools logs WARN without failing load", func(t *testing.T) {
+		var logBuf syncLogBuf
+		logger := slog.New(slog.NewTextHandler(&logBuf, &slog.HandlerOptions{Level: slog.LevelWarn}))
+
+		bundlePath := filepath.Join(dir, "zero-tools.mcpw")
+		testutil.PackBundleFile(t, fixturePath("hello.wasm"), helloV1Manifest, keys, bundlePath)
+
+		zeroPol := defaultTestPolicy(bundlePath)
+		zeroPol.EffectiveTools = policy.EffectiveToolsPolicy{AllowedScopes: []string{}}
+		slot := updater.NewModuleSlot(updater.SlotConfig{
+			ModuleID:    "zero-tools",
+			BundlePath:  bundlePath,
+			Policy:      zeroPol,
+			TrustedKeys: map[string]ed25519.PublicKey{keys.KeyID: keys.Pub},
+			Logger:      logger,
+		})
+		if err := slot.LoadInitial(ctx); err != nil {
+			t.Fatalf("expected zero allowed tools to load cleanly, got: %v", err)
+		}
+		defer func() { _ = slot.Close(ctx) }()
+
+		desc, ok := slot.CurrentDescribe()
+		if !ok || len(desc.Tools) != 0 {
+			t.Fatalf("expected 0 exposed tools, got ok=%v tools=%+v", ok, desc.Tools)
+		}
+		if !strings.Contains(logBuf.String(), "all module tools filtered out by tools policy") {
+			t.Fatalf("expected warning log for zero allowed tools, got: %s", logBuf.String())
 		}
 	})
 }

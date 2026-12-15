@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -23,6 +24,7 @@ const (
 // Re-exported ABI types so guest modules only need to import sdk/guest.
 type (
 	ToolSpec             = abi.ToolSpec
+	ToolAnnotations      = abi.ToolAnnotations
 	ResourceTemplateSpec = abi.ResourceTemplateSpec
 	CallToolResponse     = abi.CallToolResponse
 	ResourceContent      = abi.ResourceContent
@@ -41,9 +43,15 @@ type InitHandler func(config map[string]string) error
 
 // CallRequest wraps a tool invocation's arguments with typed extraction helpers.
 type CallRequest struct {
-	Name string
-	Raw  json.RawMessage
-	args map[string]any
+	Name          string
+	Raw           json.RawMessage
+	GrantedScopes []string
+	args          map[string]any
+}
+
+// HasScope reports whether scope was granted by the host for this tool call.
+func (r *CallRequest) HasScope(scope string) bool {
+	return slices.Contains(r.GrantedScopes, scope)
 }
 
 // ParseArgs decodes the JSON object arguments into a map if not already parsed.
@@ -324,6 +332,8 @@ type Server struct {
 	tools             []registeredTool
 	toolIndex         map[string]int
 	resourceTemplates []registeredResourceTemplate
+	mu                sync.RWMutex
+	grantedScopes     []string
 }
 
 // NewServer creates a new guest Server instance.
@@ -379,8 +389,26 @@ func (s *Server) Describe() abi.DescribeResponse {
 	}
 }
 
-// Init executes the registered OnInit callback.
+// GrantedScopes returns a copy of the tool scopes granted to the module at mcp_init.
+func (s *Server) GrantedScopes() []string {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return slices.Clone(s.grantedScopes)
+}
+
+// HasScope reports whether scope was granted to the module at mcp_init.
+func (s *Server) HasScope(scope string) bool {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return slices.Contains(s.grantedScopes, scope)
+}
+
+// Init stores granted scopes and executes the registered OnInit callback.
 func (s *Server) Init(req abi.InitRequest) abi.InitResponse {
+	s.mu.Lock()
+	s.grantedScopes = slices.Clone(req.GrantedScopes)
+	s.mu.Unlock()
+
 	if s.initHandler != nil {
 		if err := s.initHandler(req.Config); err != nil {
 			return abi.InitResponse{OK: false, Error: err.Error()}
@@ -395,9 +423,14 @@ func (s *Server) CallTool(req abi.CallToolRequest) abi.CallToolResponse {
 	if !ok {
 		return Errorf("unknown tool %q", req.Name)
 	}
+	granted := slices.Clone(req.GrantedScopes)
+	if len(granted) == 0 {
+		granted = s.GrantedScopes()
+	}
 	return s.tools[idx].handler(CallRequest{
-		Name: req.Name,
-		Raw:  req.Arguments,
+		Name:          req.Name,
+		Raw:           req.Arguments,
+		GrantedScopes: granted,
 	})
 }
 

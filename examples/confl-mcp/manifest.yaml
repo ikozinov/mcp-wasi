@@ -24,5 +24,14 @@ capabilities:
       - guest_path: "/uploads"
         mode: "ro"
         optional: true
+  tools:
+    scopes:
+      - "attachments:delete"
+      - "attachments:read"
+      - "attachments:write"
+      - "comments:read"
+      - "comments:write"
+      - "pages:read"
+      - "users:read"
   resources:
     recommended_memory_mb: 128

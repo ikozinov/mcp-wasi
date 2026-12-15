@@ -19,5 +19,12 @@ capabilities:
       - "JIRA_ATTACHMENT_MAX_MB"
   secrets:
     expose_to_guest: []
+  tools:
+    scopes:
+      - "attachments:read"
+      - "fields:read"
+      - "issues:read"
+      - "issues:write"
+      - "users:read"
   resources:
     recommended_memory_mb: 256

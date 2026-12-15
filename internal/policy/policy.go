@@ -16,6 +16,10 @@ const (
 	defaultCallTimeout              = 60 * time.Second
 	defaultDrainTimeout             = 30 * time.Second
 	defaultMaxHTTPResponseMB uint32 = 32
+
+	ToolsModeRO   = "ro"
+	ToolsModeRW   = "rw"
+	ToolsModeFull = "full"
 )
 
 // Policy represents the parsed and validated host policy.yaml configuration.
@@ -36,15 +40,17 @@ type ProviderSpec struct {
 	Prefix string `yaml:"prefix,omitempty"`
 }
 
-// Defaults sets global runtime limits inherited by modules.
+// Defaults sets global runtime limits and default tool access rules inherited by modules.
 type Defaults struct {
-	MaxMemoryMB       uint32 `yaml:"max_memory_mb"`
-	CallTimeout       string `yaml:"call_timeout"`
-	DrainTimeout      string `yaml:"drain_timeout"`
-	MaxHTTPResponseMB uint32 `yaml:"max_http_response_mb"`
+	MaxMemoryMB       uint32      `yaml:"max_memory_mb"`
+	CallTimeout       string      `yaml:"call_timeout"`
+	DrainTimeout      string      `yaml:"drain_timeout"`
+	MaxHTTPResponseMB uint32      `yaml:"max_http_response_mb"`
+	Tools             ToolsPolicy `yaml:"tools"`
 
-	CallTimeoutDuration  time.Duration `yaml:"-"`
-	DrainTimeoutDuration time.Duration `yaml:"-"`
+	CallTimeoutDuration  time.Duration        `yaml:"-"`
+	DrainTimeoutDuration time.Duration        `yaml:"-"`
+	EffectiveTools       EffectiveToolsPolicy `yaml:"-"`
 }
 
 // ModulePolicy defines the security sandbox and bindings for a single module slot.
@@ -56,9 +62,29 @@ type ModulePolicy struct {
 	Secrets    map[string]SecretSpec `yaml:"secrets"`
 	HTTP       HTTPPolicy            `yaml:"http"`
 	FS         FSPolicy              `yaml:"fs"`
+	Tools      ToolsPolicy           `yaml:"tools"`
 	Limits     ModuleLimits          `yaml:"limits"`
 
-	EffectiveLimits EffectiveLimits `yaml:"-"`
+	EffectiveLimits EffectiveLimits      `yaml:"-"`
+	EffectiveTools  EffectiveToolsPolicy `yaml:"-"`
+}
+
+// ToolsPolicy configures scope-based and name-based tool access control.
+type ToolsPolicy struct {
+	Mode          string   `yaml:"mode,omitempty"`
+	AllowedScopes []string `yaml:"allowed_scopes,omitempty"`
+	DeniedScopes  []string `yaml:"denied_scopes,omitempty"`
+	AllowedTools  []string `yaml:"allowed_tools,omitempty"`
+	DeniedTools   []string `yaml:"denied_tools,omitempty"`
+}
+
+// EffectiveToolsPolicy holds resolved, validated tool access rules for a module.
+type EffectiveToolsPolicy struct {
+	AllowedScopes    []string
+	DeniedScopes     []string
+	AllowedTools     []string
+	DeniedTools      []string
+	ReadOnlyOverride bool
 }
 
 // IsEnabled reports whether the module is enabled (defaults to true when omitted).
@@ -213,6 +239,11 @@ func resolveDefaults(d *Defaults) error {
 			return fmt.Errorf("invalid defaults.drain_timeout %q", d.DrainTimeout)
 		}
 	}
+	effTools, err := resolveDefaultToolsPolicy(d.Tools)
+	if err != nil {
+		return err
+	}
+	d.EffectiveTools = effTools
 	return nil
 }
 
@@ -245,7 +276,23 @@ func resolveAndValidateModule(
 		return mod, err
 	}
 	mod.EffectiveLimits = limits
+
+	effTools, err := resolveModuleToolsPolicy(id, mod.Tools, defs.EffectiveTools)
+	if err != nil {
+		return mod, err
+	}
+	mod.EffectiveTools = effTools
 	return mod, nil
+}
+
+// ApplyReadOnlyOverride enforces a monotonically narrowing read-only override
+// across defaults and every module in the policy (e.g. via CLI --read-only).
+func (p *Policy) ApplyReadOnlyOverride() {
+	p.Defaults.EffectiveTools.ReadOnlyOverride = true
+	for id, mod := range p.Modules {
+		mod.EffectiveTools.ReadOnlyOverride = true
+		p.Modules[id] = mod
+	}
 }
 
 func validateConfigAndSecrets(id string, mod ModulePolicy) error {

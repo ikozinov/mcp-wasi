@@ -3,7 +3,7 @@ type: Summary
 title: "mcp-wasi Project Context Summary"
 status: active
 created_at: 2026-12-14
-updated_at: 2026-12-14
+updated_at: 2026-12-15
 tags: [summary, mcp-wasi, architecture, security]
 ---
 
@@ -13,7 +13,7 @@ Security-first Go-рантайм (на базе `wazero` + `mark3labs/mcp-go`) �
 
 ## Статус проекта
 
-- **Текущая фаза:** MVP [REQ-001](./_requirements/docs/REQ-001.md) (`TASK-007` M0 и `TASK-001`..`TASK-006` M1..M6), эталонный сервер `examples/snowflake-mcp` [REQ-003](./_requirements/docs/REQ-003.md) (`TASK-008`..`TASK-010`), порт `examples/gitlab-mcp` [REQ-004](./_requirements/docs/REQ-004.md) (`TASK-011`..`TASK-013` + self-hosted `capabilities.http.domain_from_config`) и поддержка OCI-реестров для `.mcpw` ([ADR-005](./_topics/adr-005-oci-bundle-distribution.md), [REQ-005](./_requirements/docs/REQ-005.md), `TASK-014`..`TASK-016` + CI/CD публикация в `ghcr.io/ikozinov/mcp-wasi/*`) **реализованы и верифицированы** (`task build`, `task verify-all`, `lint-go`, `lint-arch`, `lint-wasm`, `govulncheck`, `go test -race ./...`). В roadmap — Фаза 2 ([REQ-002](./_requirements/docs/REQ-002.md)).
+- **Текущая фаза:** MVP [REQ-001](./_requirements/docs/REQ-001.md) (`TASK-007` M0 и `TASK-001`..`TASK-006` M1..M6), эталонный сервер `examples/snowflake-mcp` [REQ-003](./_requirements/docs/REQ-003.md) (`TASK-008`..`TASK-010`), порт `examples/gitlab-mcp` [REQ-004](./_requirements/docs/REQ-004.md) (`TASK-011`..`TASK-013` + self-hosted `capabilities.http.domain_from_config`), поддержка OCI-реестров для `.mcpw` ([ADR-005](./_topics/adr-005-oci-bundle-distribution.md), [REQ-005](./_requirements/docs/REQ-005.md), `TASK-014`..`TASK-016` + CI/CD публикация в `ghcr.io/ikozinov/mcp-wasi/*`) и контроль доступа к тулам (`Tool Scopes`, `ro`/`rw`/`full`, адаптивные Guards с `OptionalScopes`, MCP `ToolAnnotations` и CLI `--read-only`: [ADR-006](./_topics/adr-006-tool-scopes-and-access-control.md), [REQ-006](./_requirements/docs/REQ-006.md), `TASK-017`..`TASK-019`) **реализованы и верифицированы** (`task build`, `task verify-all`, `lint-go`, `lint-arch`, `lint-wasm`, `govulncheck`, `go test -race ./...`). В roadmap — Фаза 2 ([REQ-002](./_requirements/docs/REQ-002.md)).
 - **Целевой стек:** Go `1.27+` (без CGo и без TinyGo), `wazero`, `mark3labs/mcp-go` (только на хосте), `GOOS=wasip1 GOARCH=wasm -buildmode=c-shared` (для гостевых модулей).
 - **Примеры серверов:** `confl-mcp`, `jira-mcp`, `snowflake-mcp` (PAT Auth поверх Snowflake SQL REST API v2), `gitlab-mcp` (`client-go` поверх `wasmhttp` с `PRIVATE-TOKEN`/`bearer` и `domain_from_config`) и `hello` как zero-capability фикстура.
 
@@ -29,5 +29,5 @@ Security-first Go-рантайм (на базе `wazero` + `mark3labs/mcp-go`) �
 
 - [index.md](./index.md) — корневой индекс графа знаний.
 - [log.md](./log.md) — журнал архитектурных решений и изменений.
-- `_topics/` — [Architecture Overview](./_topics/architecture-overview.md), [ADR-001](./_topics/adr-001-guest-host-abi.md), [ADR-002](./_topics/adr-002-security-secrets-providers.md), [ADR-003](./_topics/adr-003-bundle-and-inplace-update.md), [ADR-004](./_topics/adr-004-quality-testing-linting.md), [ADR-005](./_topics/adr-005-oci-bundle-distribution.md), [Анализ `mcp-servers-go`](./_topics/reference-mcp-servers-analysis.md).
-- `_requirements/` — [REQ-001](./_requirements/docs/REQ-001.md) (`TASK-007` [M0], `TASK-001`..`TASK-006` [M1..M6]), [REQ-002](./_requirements/docs/REQ-002.md), [REQ-003](./_requirements/docs/REQ-003.md) (`TASK-008`..`TASK-010`, `examples/snowflake-mcp`), [REQ-004](./_requirements/docs/REQ-004.md) (`TASK-011`..`TASK-013`, `examples/gitlab-mcp`) и [REQ-005](./_requirements/docs/REQ-005.md) (`TASK-014`..`TASK-016`, OCI-дистрибуция `.mcpw`).
+- `_topics/` — [Architecture Overview](./_topics/architecture-overview.md), [ADR-001](./_topics/adr-001-guest-host-abi.md), [ADR-002](./_topics/adr-002-security-secrets-providers.md), [ADR-003](./_topics/adr-003-bundle-and-inplace-update.md), [ADR-004](./_topics/adr-004-quality-testing-linting.md), [ADR-005](./_topics/adr-005-oci-bundle-distribution.md), [ADR-006](./_topics/adr-006-tool-scopes-and-access-control.md), [Анализ `mcp-servers-go`](./_topics/reference-mcp-servers-analysis.md).
+- `_requirements/` — [REQ-001](./_requirements/docs/REQ-001.md) (`TASK-007` [M0], `TASK-001`..`TASK-006` [M1..M6]), [REQ-002](./_requirements/docs/REQ-002.md), [REQ-003](./_requirements/docs/REQ-003.md) (`TASK-008`..`TASK-010`, `examples/snowflake-mcp`), [REQ-004](./_requirements/docs/REQ-004.md) (`TASK-011`..`TASK-013`, `examples/gitlab-mcp`), [REQ-005](./_requirements/docs/REQ-005.md) (`TASK-014`..`TASK-016`, OCI-дистрибуция `.mcpw`) и [REQ-006](./_requirements/docs/REQ-006.md) (`TASK-017`..`TASK-019`, `Tool Scopes` & RO/RW/Full Access Control).

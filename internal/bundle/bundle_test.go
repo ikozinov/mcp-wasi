@@ -425,3 +425,86 @@ func TestWriteAtomic(t *testing.T) {
 		t.Fatal("expected empty outPath error")
 	}
 }
+
+func TestManifestToolScopesValidation(t *testing.T) {
+	dir := t.TempDir()
+	privPath, pubPath, err := bundle.GenerateKeyPair(dir, "k")
+	if err != nil {
+		t.Fatal(err)
+	}
+	priv, err := bundle.LoadPrivateKey(privPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	pub, err := bundle.LoadPublicKeyFile(pubPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	wasmPath := filepath.Join("..", "..", "dist", "fixtures", "hello.wasm")
+	packWithManifest := func(t *testing.T, manYAML string) ([]byte, error) {
+		t.Helper()
+		manPath := filepath.Join(t.TempDir(), "manifest.yaml")
+		outPath := filepath.Join(t.TempDir(), "out.mcpw")
+		if wErr := os.WriteFile(manPath, []byte(manYAML), 0o600); wErr != nil {
+			t.Fatal(wErr)
+		}
+		_, packErr := bundle.Pack(bundle.PackOptions{
+			WasmPath:     wasmPath,
+			ManifestPath: manPath,
+			PrivateKey:   priv,
+			KeyID:        "k",
+			OutPath:      outPath,
+		})
+		if packErr != nil {
+			return nil, packErr
+		}
+		return os.ReadFile(outPath)
+	}
+
+	t.Run("accepts valid sorted tool scopes", func(t *testing.T) {
+		raw, packErr := packWithManifest(t, `schema_version: "1"
+name: "test"
+version: "1.0.0"
+abi_version: 1
+capabilities:
+  tools:
+    scopes:
+      - "pages:read"
+      - "read"
+`)
+		if packErr != nil {
+			t.Fatalf("unexpected Pack error: %v", packErr)
+		}
+		b, vErr := bundle.OpenAndVerify(raw, map[string]ed25519.PublicKey{"k": pub})
+		if vErr != nil {
+			t.Fatalf("unexpected OpenAndVerify error: %v", vErr)
+		}
+		if len(b.Manifest.Capabilities.Tools.Scopes) != 2 {
+			t.Fatalf("unexpected scopes: %v", b.Manifest.Capabilities.Tools.Scopes)
+		}
+		insp, iErr := bundle.InspectUnverified(raw)
+		if iErr != nil || len(insp.Manifest.Capabilities.Tools.Scopes) != 2 {
+			t.Fatalf("unexpected InspectUnverified: %v, scopes=%v", iErr, insp.Manifest.Capabilities.Tools.Scopes)
+		}
+	})
+
+	invalidCases := []struct {
+		name    string
+		scopes  string
+		wantSub string
+	}{
+		{"wildcard", `      - "*:read"`, "invalid manifest capabilities.tools.scopes"},
+		{"uppercase", `      - "Pages:read"`, "invalid manifest capabilities.tools.scopes"},
+		{"spaces", `      - "pages read"`, "invalid manifest capabilities.tools.scopes"},
+		{"duplicate", "      - \"read\"\n      - \"read\"", "duplicate manifest capabilities.tools.scopes"},
+	}
+	for _, tc := range invalidCases {
+		t.Run(tc.name, func(t *testing.T) {
+			man := "schema_version: \"1\"\nname: \"test\"\nversion: \"1.0.0\"\nabi_version: 1\ncapabilities:\n  tools:\n    scopes:\n" + tc.scopes + "\n"
+			if _, packErr := packWithManifest(t, man); packErr == nil || !strings.Contains(packErr.Error(), tc.wantSub) {
+				t.Fatalf("expected error containing %q, got: %v", tc.wantSub, packErr)
+			}
+		})
+	}
+}

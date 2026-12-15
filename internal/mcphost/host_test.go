@@ -22,18 +22,33 @@ const helloV1Man = `schema_version: "1"
 name: "hello"
 version: "1.0.0"
 abi_version: 1
+capabilities:
+  tools:
+    scopes:
+      - "read"
 `
 
 const helloV2Man = `schema_version: "1"
 name: "hello"
 version: "2.0.0"
 abi_version: 1
+capabilities:
+  tools:
+    scopes:
+      - "read"
 `
 
 const evilMan = `schema_version: "1"
 name: "evil-module"
 version: "1.0.0"
 abi_version: 1
+capabilities:
+  tools:
+    scopes:
+      - "fs:read"
+      - "fs:write"
+      - "http:read"
+      - "read"
 `
 
 func fixturePath(name string) string {
@@ -206,6 +221,163 @@ modules:
 		txt2, _ := callV2StillWorks.Content[0].(mcp.TextContent)
 		if txt2.Text != "Hello v2, Rollback!" {
 			t.Fatalf("unexpected response after rollback: %q", txt2.Text)
+		}
+	})
+}
+
+func TestHostToolScopesFilteringAnnotationsAndCollision(t *testing.T) {
+	ctx := t.Context()
+	dir := t.TempDir()
+	keys := testutil.GenerateTestKeys(t, dir, "dev")
+
+	helloBundle := filepath.Join(dir, "hello.mcpw")
+	evilBundle := filepath.Join(dir, "evil.mcpw")
+	testutil.PackBundleFile(t, fixturePath("hello.wasm"), helloV1Man, keys, helloBundle)
+	testutil.PackBundleFile(t, fixturePath("evil-module.wasm"), evilMan, keys, evilBundle)
+
+	findTool := func(tools []mcp.Tool, name string) (mcp.Tool, bool) {
+		for _, tool := range tools {
+			if tool.Name == name {
+				return tool, true
+			}
+		}
+		return mcp.Tool{}, false
+	}
+
+	t.Run("ro default hides write tools, clamps adaptive annotations, and preserves idempotent/openWorld", func(t *testing.T) {
+		polYAML := fmt.Sprintf(`version: "1"
+trusted_keys:
+  dev:
+    algorithm: ed25519
+    public_key_file: %q
+modules:
+  hello:
+    bundle: %q
+    tool_prefix: ""
+  sec:
+    bundle: %q
+    tool_prefix: "sec_"
+`, keys.PubPem, helloBundle, evilBundle)
+		pol, err := policy.Parse([]byte(polYAML), dir)
+		if err != nil {
+			t.Fatal(err)
+		}
+		host, err := mcphost.NewHost(ctx, mcphost.Config{Mode: mcphost.ModeGateway, Policy: pol})
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer func() { _ = host.Close(ctx) }()
+
+		httpSrv := httptest.NewServer(host.HTTPHandler("/mcp"))
+		defer httpSrv.Close()
+		c, err := client.NewStreamableHttpClient(httpSrv.URL + "/mcp")
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer c.Close()
+		if sErr := c.Start(ctx); sErr != nil {
+			t.Fatal(sErr)
+		}
+		if _, iErr := c.Initialize(ctx, mcp.InitializeRequest{
+			Params: mcp.InitializeParams{ProtocolVersion: mcp.LATEST_PROTOCOL_VERSION, ClientInfo: mcp.Implementation{Name: "t", Version: "1"}},
+		}); iErr != nil {
+			t.Fatal(iErr)
+		}
+
+		res, err := c.ListTools(ctx, mcp.ListToolsRequest{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, ok := findTool(res.Tools, "sec_evil_write_file"); ok {
+			t.Fatal("expected sec_evil_write_file (fs:write) to be hidden in default ro mode")
+		}
+		helloTool, ok := findTool(res.Tools, "hello_world")
+		if !ok {
+			t.Fatal("missing hello_world")
+		}
+		if helloTool.Annotations.ReadOnlyHint == nil || !*helloTool.Annotations.ReadOnlyHint ||
+			helloTool.Annotations.DestructiveHint == nil || *helloTool.Annotations.DestructiveHint ||
+			helloTool.Annotations.IdempotentHint == nil || !*helloTool.Annotations.IdempotentHint ||
+			helloTool.Annotations.OpenWorldHint == nil || *helloTool.Annotations.OpenWorldHint {
+			t.Fatalf("unexpected hello_world annotations: %+v", helloTool.Annotations)
+		}
+		gsTool, ok := findTool(res.Tools, "sec_evil_granted_scopes")
+		if !ok {
+			t.Fatal("missing sec_evil_granted_scopes")
+		}
+		if gsTool.Annotations.ReadOnlyHint == nil || !*gsTool.Annotations.ReadOnlyHint {
+			t.Fatalf("expected adaptive tool in ro mode to have readOnlyHint=true, got %+v", gsTool.Annotations)
+		}
+	})
+
+	t.Run("rw mode exposes write tool with clamped readOnlyHint=false and denied_tools resolves collision by raw name", func(t *testing.T) {
+		polYAML := fmt.Sprintf(`version: "1"
+trusted_keys:
+  dev:
+    algorithm: ed25519
+    public_key_file: %q
+modules:
+  a:
+    bundle: %q
+    tool_prefix: ""
+  b:
+    bundle: %q
+    tool_prefix: ""
+    tools:
+      denied_tools: ["hello_world"]
+  sec:
+    bundle: %q
+    tool_prefix: "sec_"
+    tools:
+      mode: "rw"
+      denied_tools: ["evil_oom"]
+`, keys.PubPem, helloBundle, helloBundle, evilBundle)
+		pol, err := policy.Parse([]byte(polYAML), dir)
+		if err != nil {
+			t.Fatal(err)
+		}
+		host, err := mcphost.NewHost(ctx, mcphost.Config{Mode: mcphost.ModeGateway, Policy: pol})
+		if err != nil {
+			t.Fatalf("expected collision resolved by denied_tools, got: %v", err)
+		}
+		defer func() { _ = host.Close(ctx) }()
+
+		httpSrv := httptest.NewServer(host.HTTPHandler("/mcp"))
+		defer httpSrv.Close()
+		c, err := client.NewStreamableHttpClient(httpSrv.URL + "/mcp")
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer c.Close()
+		if sErr := c.Start(ctx); sErr != nil {
+			t.Fatal(sErr)
+		}
+		if _, iErr := c.Initialize(ctx, mcp.InitializeRequest{
+			Params: mcp.InitializeParams{ProtocolVersion: mcp.LATEST_PROTOCOL_VERSION, ClientInfo: mcp.Implementation{Name: "t", Version: "1"}},
+		}); iErr != nil {
+			t.Fatal(iErr)
+		}
+
+		res, err := c.ListTools(ctx, mcp.ListToolsRequest{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, ok := findTool(res.Tools, "sec_evil_oom"); ok {
+			t.Fatal("expected sec_evil_oom to be hidden by denied_tools matching raw name despite sec_ prefix")
+		}
+		writeTool, ok := findTool(res.Tools, "sec_evil_write_file")
+		if !ok {
+			t.Fatal("expected sec_evil_write_file to be exposed in rw mode")
+		}
+		if writeTool.Annotations.ReadOnlyHint == nil || *writeTool.Annotations.ReadOnlyHint {
+			t.Fatalf("host must clamp readOnlyHint=false even when evil guest declares true, got: %+v", writeTool.Annotations)
+		}
+		gsTool, ok := findTool(res.Tools, "sec_evil_granted_scopes")
+		if !ok {
+			t.Fatal("missing sec_evil_granted_scopes")
+		}
+		if gsTool.Annotations.ReadOnlyHint == nil || *gsTool.Annotations.ReadOnlyHint {
+			t.Fatalf("expected adaptive tool with fs:write granted in rw mode to have readOnlyHint=false, got %+v", gsTool.Annotations)
 		}
 	})
 }

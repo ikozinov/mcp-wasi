@@ -3,11 +3,27 @@ type: Log
 title: "mcp-wasi Architecture & Specification Changelog"
 status: active
 created_at: 2026-12-14
-updated_at: 2026-12-14
+updated_at: 2026-12-15
 tags: [changelog, decisions, history]
 ---
 
 # Changelog — `mcp-wasi`
+
+## 2026-12-15 (Доработка #10) — Реализация контроля доступа к тулам (`ADR-006`, `REQ-006`: `TASK-017`..`TASK-019`)
+
+- Выполнены и верифицированы все задачи `TASK-017`..`TASK-019` по [REQ-006](./_requirements/docs/REQ-006.md):
+  - **TASK-017:** добавлены `ToolAnnotations`, `Scopes`, `OptionalScopes`, `GrantedScopes` и `ValidateScope`/`IsReadScope`/`IsWriteScope`/`IsDeleteScope` в `internal/abi` (`abi.go`, `scopes.go`), `GrantedScopes()`/`HasScope()` в `sdk/guest/server.go`, `capabilities.tools.scopes` в `internal/bundle`, `ArtifactToolsCapability` и сверка консистентности `tools.scopes` в `internal/oci`, движок `ToolsPolicy` (`ro` по умолчанию, `rw`, `full`, AND-семантика, `EvaluateTool`, `ValidateDescribeScopes`, `ApplyReadOnlyOverride`) в `internal/policy` + юнит-тесты.
+  - **TASK-018:** сохранение `GrantedScopes` при taint recovery в `internal/runtime`, строгая fail-closed проверка `validate_scopes`, фильтрация `EffectiveDescribe`, блокировка запрещённых тулов до Wasm и инъекция `EffectiveScopes` в `internal/updater`, фильтрация `tools/list` и авто-вывод/clamping MCP `ToolAnnotation` в `internal/mcphost`, флаг `--read-only` для `run`/`serve` и вывод `tools.scopes` в `inspect` (`cmd/mcp-wasi`) + компонентные тесты.
+  - **TASK-019:** мигрированы все 5 эталонных модулей (`hello`, `confl-mcp`, `jira-mcp`, `snowflake-mcp` с заменой `SNOWFLAKE_READ_ONLY` на `req.HasScope("query:write")`, `gitlab-mcp`), фикстуры (`hello-v2`, `evil-module`), `configs/policy.example.yaml`, `configs/policy.ghcr.yaml`, `README.md`, добавлены E2E-тесты (`tests/e2e/scopes_test.go`, расширены `snowflake_test.go`, `pilots_test.go`, `oci_test.go`, `e2e_test.go`) и пройдены `task build`, `task verify-all`, `task lint` (`lint-go`, `lint-arch`, `lint-wasm`, `vulncheck`) и `go test -race ./...`.
+
+## 2026-12-15 (Доработка #9) — Спецификация контроля доступа к тулам (`ADR-006`, `REQ-006`: `TASK-017`..`TASK-019`)
+
+- По результатам дизайн-интервью (`/grill-me`) подготовлены архитектурное решение [ADR-006](./_topics/adr-006-tool-scopes-and-access-control.md), спецификация [REQ-006](./_requirements/docs/REQ-006.md) и декомпозиция `TASK-017`..`TASK-019` для модели доступа к инструментам:
+  - **Модель `Tool Scopes`:** OAuth/RBAC-скоупы (`read`, `write`, `delete`, `admin`, `<resource>:<action>`) с AND-семантикой требуемых прав, glob-паттернами и приоритетом `deny > allow`.
+  - **Конфигурация (`policy.yaml` + CLI):** секция `tools:` в `defaults` и `modules.<id>` с шорткатами `mode: ro | rw | full` (`ro` = `["read", "*:read"]` по умолчанию, `rw` = `["read", "*:read", "write", "*:write"]` без `delete`/`admin`, `full` = `["*"]`), взаимоисключающим `allowed_scopes`, `denied_scopes`, `allowed_tools`/`denied_tools` по raw-имени и монотонно сужающим CLI-флагом `--read-only` для `run`/`serve`.
+  - **Строгий Fail-Closed и OCI Audit:** `Scopes` строго обязательны для всех тулов; модуль декларирует список скоупов в подписанном `manifest.yaml` (`capabilities.tools.scopes`), который пробрасывается в OCI `ArtifactConfig` / `mcp-wasi inspect` (с проверкой консистентности на `pull`) и сверяется хостом с `mcp_describe`.
+  - **Адаптивные (Guarded) тулы:** `OptionalScopes` + передача `granted_scopes` в `InitRequest` (с сохранением при taint recovery в `internal/runtime`) и `CallToolRequest` (`req.HasScope(...)`), перевод `examples/snowflake-mcp` (`sqlguard.go`) на единый механизм политики с удалением `SNOWFLAKE_READ_ONLY`.
+  - **MCP `ToolAnnotations`:** обратно совместимое расширение ABI v1 полем `Annotations` и проброс `mcp.ToolAnnotation` в `mcphost` с авто-выводом и принудительным safety clamping `readOnlyHint`/`destructiveHint` по эффективным скоупам.
 
 ## 2026-12-15 (Доработка #8) — Реализация OCI-дистрибуции (`REQ-005`: `TASK-014`..`TASK-016`) и GitHub Actions CI/CD для `ghcr.io`
 

@@ -6,5 +6,8 @@ wasm_sha256: ""
 built_at: ""
 
 capabilities:
+  tools:
+    scopes:
+      - "read"
   resources:
     recommended_memory_mb: 64

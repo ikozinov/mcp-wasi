@@ -11,6 +11,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -98,6 +99,10 @@ modules:
 	runCLI(t, ctx, bin, "push", "--bundle", v2Local, "--ref", refV2, "--policy", policyPath, "--module", "hello", "--plain-http")
 
 	// 3. Inspect --json on v1 and ensure layer was NOT downloaded.
+	inspectHuman := runCLI(t, ctx, bin, "inspect", "--ref", refV1, "--plain-http")
+	if !strings.Contains(inspectHuman, "tools.scopes:") || !strings.Contains(inspectHuman, "[read]") {
+		t.Fatalf("expected tools.scopes in inspect output, got:\n%s", inspectHuman)
+	}
 	inspectOut := runCLI(t, ctx, bin, "inspect", "--ref", refV1, "--json", "--plain-http")
 	var inspectDoc struct {
 		ManifestDigest string `json:"manifest_digest"`
@@ -109,6 +114,11 @@ modules:
 			Signature  struct {
 				KeyID string `json:"key_id"`
 			} `json:"signature"`
+			Capabilities struct {
+				Tools struct {
+					Scopes []string `json:"scopes"`
+				} `json:"tools"`
+			} `json:"capabilities"`
 		} `json:"config"`
 	}
 	if err := json.Unmarshal([]byte(inspectOut), &inspectDoc); err != nil {
@@ -116,6 +126,9 @@ modules:
 	}
 	if inspectDoc.Config.Name != "hello" || inspectDoc.Config.Version != "1.0.0" || inspectDoc.Config.Signature.KeyID != "dev" {
 		t.Fatalf("unexpected inspect metadata: %+v", inspectDoc)
+	}
+	if !slices.Equal(inspectDoc.Config.Capabilities.Tools.Scopes, []string{"read"}) {
+		t.Fatalf("unexpected inspect tools.scopes: %v", inspectDoc.Config.Capabilities.Tools.Scopes)
 	}
 	if inspectDoc.ManifestDigest == "" || inspectDoc.LayerDigest == "" || inspectDoc.Config.WasmSHA256 == "" {
 		t.Fatalf("expected non-empty digests in inspect output: %+v", inspectDoc)

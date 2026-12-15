@@ -657,6 +657,10 @@ func registerJiraTools(s *guest.Server, h *jiraHolder) {
 	s.AddTool(guest.ToolSpec{
 		Name:        "create_issue",
 		Description: "Create a new Jira issue",
+		Scopes:      []string{"issues:write"},
+		Annotations: &guest.ToolAnnotations{
+			IdempotentHint: new(false),
+		},
 		InputSchema: guest.ObjectSchema(map[string]guest.PropertySchema{
 			"projectKey":  guest.StringProp("Key of the project to create the issue in", true),
 			"summary":     guest.StringProp("Issue title/summary", true),
@@ -669,6 +673,7 @@ func registerJiraTools(s *guest.Server, h *jiraHolder) {
 	s.AddTool(guest.ToolSpec{
 		Name:        "get_user",
 		Description: "Get a user's account ID by email address",
+		Scopes:      []string{"users:read"},
 		InputSchema: guest.ObjectSchema(map[string]guest.PropertySchema{
 			"email": guest.StringProp("Email address of the user to look up", true),
 		}),
@@ -677,6 +682,7 @@ func registerJiraTools(s *guest.Server, h *jiraHolder) {
 	s.AddTool(guest.ToolSpec{
 		Name:        "get_issue",
 		Description: "Get issue details by issue key",
+		Scopes:      []string{"issues:read"},
 		InputSchema: guest.ObjectSchema(map[string]guest.PropertySchema{
 			"issueKey": guest.StringProp("Issue key (e.g., 'FP-123', 'PROJECT-456')", true),
 		}),
@@ -685,6 +691,7 @@ func registerJiraTools(s *guest.Server, h *jiraHolder) {
 	s.AddTool(guest.ToolSpec{
 		Name:        "get_issues",
 		Description: "Get details for multiple issues by their keys",
+		Scopes:      []string{"issues:read"},
 		InputSchema: guest.ObjectSchema(map[string]guest.PropertySchema{
 			"issueKeys": guest.StringProp("Issue keys separated by spaces or commas", true),
 		}),
@@ -693,6 +700,7 @@ func registerJiraTools(s *guest.Server, h *jiraHolder) {
 	s.AddTool(guest.ToolSpec{
 		Name:        "search_issues",
 		Description: "Search Jira issues using JQL via the enhanced Cloud search API",
+		Scopes:      []string{"issues:read"},
 		InputSchema: guest.ObjectSchema(map[string]guest.PropertySchema{
 			"jql":        guest.StringProp("JQL query, e.g. project = FP AND status = \"In Progress\"", true),
 			"maxResults": guest.StringProp("Maximum issues to return (default 50, max 1000)"),
@@ -703,6 +711,7 @@ func registerJiraTools(s *guest.Server, h *jiraHolder) {
 	s.AddTool(guest.ToolSpec{
 		Name:        "list_fields",
 		Description: "List Jira system and global custom fields (id, name, type, JQL clause names)",
+		Scopes:      []string{"fields:read"},
 		InputSchema: guest.ObjectSchema(map[string]guest.PropertySchema{
 			"query":      guest.StringProp("Optional case-insensitive filter"),
 			"customOnly": guest.StringProp("If true, return only custom fields"),
@@ -712,6 +721,7 @@ func registerJiraTools(s *guest.Server, h *jiraHolder) {
 	s.AddTool(guest.ToolSpec{
 		Name:        "download_attachment",
 		Description: "Download a Jira issue attachment and expose it as a one-time MCP resource (attachment://<token>)",
+		Scopes:      []string{"attachments:read"},
 		InputSchema: guest.ObjectSchema(map[string]guest.PropertySchema{
 			"attachmentId": guest.StringProp("Attachment ID from get_issue / get_issues Attachments list", true),
 		}),

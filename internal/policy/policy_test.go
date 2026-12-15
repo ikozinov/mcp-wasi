@@ -4,9 +4,11 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 
+	"github.com/ikozinov/mcp-wasi/internal/abi"
 	"github.com/ikozinov/mcp-wasi/internal/bundle"
 	"github.com/ikozinov/mcp-wasi/internal/policy"
 )
@@ -426,4 +428,282 @@ func TestCheckResolvedCapabilities(t *testing.T) {
 	if err := policy.CheckResolvedCapabilities(man, mod, map[string]string{"GITLAB_API_URL": "https://u:p@gitlab.company.com"}); err == nil || !strings.Contains(err.Error(), "userinfo") {
 		t.Fatalf("expected userinfo error, got: %v", err)
 	}
+}
+
+func TestToolsPolicyParsingModesAndInheritance(t *testing.T) {
+	dir := t.TempDir()
+	_, pubPath, err := bundle.GenerateKeyPair(dir, "k1")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	parsePol := func(t *testing.T, body string) (*policy.Policy, error) {
+		t.Helper()
+		full := fmt.Sprintf("version: \"1\"\ntrusted_keys:\n  k1:\n    algorithm: ed25519\n    public_key_file: %q\n%s", pubPath, body)
+		return policy.Parse([]byte(full), dir)
+	}
+
+	t.Run("defaults to ro when tools section omitted", func(t *testing.T) {
+		pol, pErr := parsePol(t, `modules:
+  confl:
+    bundle: "./confl.mcpw"
+`)
+		if pErr != nil {
+			t.Fatalf("Parse failed: %v", pErr)
+		}
+		eff := pol.Modules["confl"].EffectiveTools
+		if !slices.Equal(eff.AllowedScopes, []string{"read", "*:read"}) {
+			t.Fatalf("default AllowedScopes = %v, want [read *:read]", eff.AllowedScopes)
+		}
+		if !eff.ScopeAllowed("read") || !eff.ScopeAllowed("pages:read") || eff.ScopeAllowed("write") || eff.ScopeAllowed("comments:write") || eff.ScopeAllowed("attachments:delete") {
+			t.Fatalf("unexpected ro scope decisions for %+v", eff)
+		}
+	})
+
+	t.Run("expands ro, rw, full modes and inherits per dimension", func(t *testing.T) {
+		pol, pErr := parsePol(t, `defaults:
+  tools:
+    mode: "rw"
+    denied_scopes: ["secrets:*"]
+    denied_tools: ["dangerous_*"]
+modules:
+  inherited_rw:
+    bundle: "./a.mcpw"
+  override_full:
+    bundle: "./b.mcpw"
+    tools:
+      mode: "full"
+      allowed_tools: ["confluence_*"]
+  explicit_empty:
+    bundle: "./c.mcpw"
+    tools:
+      allowed_scopes: []
+      denied_tools: []
+`)
+		if pErr != nil {
+			t.Fatalf("Parse failed: %v", pErr)
+		}
+
+		rw := pol.Modules["inherited_rw"].EffectiveTools
+		if !rw.ScopeAllowed("read") || !rw.ScopeAllowed("comments:write") || rw.ScopeAllowed("attachments:delete") || rw.ScopeAllowed("admin") || rw.ScopeAllowed("secrets:read") {
+			t.Fatalf("unexpected inherited_rw scope decisions: %+v", rw)
+		}
+		if !slices.Equal(rw.DeniedTools, []string{"dangerous_*"}) {
+			t.Fatalf("expected inherited denied_tools, got %v", rw.DeniedTools)
+		}
+
+		full := pol.Modules["override_full"].EffectiveTools
+		if !full.ScopeAllowed("attachments:delete") || !full.ScopeAllowed("pipelines:trigger") || full.ScopeAllowed("secrets:write") {
+			t.Fatalf("unexpected override_full scope decisions: %+v", full)
+		}
+		if !slices.Equal(full.AllowedTools, []string{"confluence_*"}) || !slices.Equal(full.DeniedTools, []string{"dangerous_*"}) {
+			t.Fatalf("unexpected override_full tool filters: %+v", full)
+		}
+
+		empty := pol.Modules["explicit_empty"].EffectiveTools
+		if len(empty.AllowedScopes) != 0 || empty.ScopeAllowed("read") {
+			t.Fatalf("explicit allowed_scopes: [] should deny all scopes, got %+v", empty)
+		}
+		if len(empty.DeniedTools) != 0 {
+			t.Fatalf("explicit denied_tools: [] should clear inherited denied_tools, got %v", empty.DeniedTools)
+		}
+	})
+
+	t.Run("rejects invalid mode, mutual exclusion, and bad patterns", func(t *testing.T) {
+		badCases := []struct {
+			name    string
+			yaml    string
+			wantSub string
+		}{
+			{
+				"invalid mode",
+				"defaults:\n  tools:\n    mode: admin\n",
+				"unsupported tools.mode",
+			},
+			{
+				"mode and allowed_scopes mutually exclusive",
+				"modules:\n  m:\n    bundle: ./m.mcpw\n    tools:\n      mode: ro\n      allowed_scopes: [\"read\"]\n",
+				"mutually exclusive",
+			},
+			{
+				"mode and empty allowed_scopes mutually exclusive",
+				"modules:\n  m:\n    bundle: ./m.mcpw\n    tools:\n      mode: ro\n      allowed_scopes: []\n",
+				"mutually exclusive",
+			},
+			{
+				"bad scope pattern uppercase",
+				"modules:\n  m:\n    bundle: ./m.mcpw\n    tools:\n      allowed_scopes: [\"Pages:read\"]\n",
+				"allowed_scopes",
+			},
+			{
+				"bad scope pattern slash",
+				"modules:\n  m:\n    bundle: ./m.mcpw\n    tools:\n      denied_scopes: [\"pages/read\"]\n",
+				"denied_scopes",
+			},
+			{
+				"bad tool pattern whitespace",
+				"modules:\n  m:\n    bundle: ./m.mcpw\n    tools:\n      denied_tools: [\"bad tool\"]\n",
+				"denied_tools",
+			},
+			{
+				"bad tool pattern slash",
+				"modules:\n  m:\n    bundle: ./m.mcpw\n    tools:\n      allowed_tools: [\"a/b\"]\n",
+				"allowed_tools",
+			},
+			{
+				"bad glob syntax in tool pattern",
+				"modules:\n  m:\n    bundle: ./m.mcpw\n    tools:\n      denied_tools: [\"[unclosed\"]\n",
+				"invalid glob",
+			},
+			{
+				"disallowed bracket in scope pattern",
+				"modules:\n  m:\n    bundle: ./m.mcpw\n    tools:\n      denied_scopes: [\"[unclosed\"]\n",
+				"invalid character",
+			},
+		}
+		for _, tc := range badCases {
+			t.Run(tc.name, func(t *testing.T) {
+				if _, pErr := parsePol(t, tc.yaml); pErr == nil || !strings.Contains(pErr.Error(), tc.wantSub) {
+					t.Fatalf("expected error containing %q, got: %v", tc.wantSub, pErr)
+				}
+			})
+		}
+	})
+
+	t.Run("ApplyReadOnlyOverride narrows monotonically without expanding", func(t *testing.T) {
+		pol, pErr := parsePol(t, `modules:
+  confl:
+    bundle: "./confl.mcpw"
+    tools:
+      mode: "full"
+      denied_scopes: ["pages:read"]
+`)
+		if pErr != nil {
+			t.Fatalf("Parse failed: %v", pErr)
+		}
+		pol.ApplyReadOnlyOverride()
+		eff := pol.Modules["confl"].EffectiveTools
+		if !eff.ReadOnlyOverride {
+			t.Fatal("expected ReadOnlyOverride=true")
+		}
+		if !eff.ScopeAllowed("comments:read") || !eff.ScopeAllowed("read") {
+			t.Fatal("expected non-denied read scopes to remain allowed")
+		}
+		if eff.ScopeAllowed("pages:read") {
+			t.Fatal("ApplyReadOnlyOverride must NOT expand previously denied pages:read")
+		}
+		if eff.ScopeAllowed("comments:write") || eff.ScopeAllowed("attachments:delete") || eff.ScopeAllowed("admin") {
+			t.Fatal("ApplyReadOnlyOverride must block all non-read scopes")
+		}
+	})
+}
+
+func TestEvaluateToolGrantedScopesAndValidateDescribe(t *testing.T) {
+	t.Parallel()
+
+	t.Run("EvaluateTool AND semantics, deny > allow, OptionalScopes", func(t *testing.T) {
+		eff := policy.EffectiveToolsPolicy{
+			AllowedScopes: []string{"*:read", "comments:write"},
+			DeniedScopes:  []string{"users:read"},
+			AllowedTools:  []string{"confluence_*", "execute_query"},
+			DeniedTools:   []string{"confluence_secret_*"},
+		}
+
+		if d := policy.EvaluateTool(abi.ToolSpec{Name: "confluence_unscoped"}, eff); d.Allowed || d.Reason != "unscoped" {
+			t.Fatalf("expected unscoped deny, got %+v", d)
+		}
+		if d := policy.EvaluateTool(abi.ToolSpec{Name: "confluence_secret_get", Scopes: []string{"pages:read"}}, eff); d.Allowed || d.Reason != "denied_tools" {
+			t.Fatalf("expected denied_tools, got %+v", d)
+		}
+		if d := policy.EvaluateTool(abi.ToolSpec{Name: "other_tool", Scopes: []string{"pages:read"}}, eff); d.Allowed || d.Reason != "allowed_tools" {
+			t.Fatalf("expected allowed_tools, got %+v", d)
+		}
+		if d := policy.EvaluateTool(abi.ToolSpec{Name: "confluence_user", Scopes: []string{"pages:read", "users:read"}}, eff); d.Allowed || d.Reason != "scope_denied" || d.DeniedScope != "users:read" {
+			t.Fatalf("expected AND-scope deny on users:read, got %+v", d)
+		}
+		if d := policy.EvaluateTool(abi.ToolSpec{Name: "confluence_upload", Scopes: []string{"attachments:write"}}, eff); d.Allowed || d.Reason != "scope_denied" {
+			t.Fatalf("expected scope_denied for attachments:write, got %+v", d)
+		}
+
+		// Adaptive tool: required query:read granted, optional query:write denied, optional comments:write granted.
+		d := policy.EvaluateTool(abi.ToolSpec{
+			Name:           "execute_query",
+			Scopes:         []string{"query:read"},
+			OptionalScopes: []string{"query:write", "comments:write"},
+		}, eff)
+		if !d.Allowed || !slices.Equal(d.EffectiveScopes, []string{"comments:write", "query:read"}) {
+			t.Fatalf("unexpected adaptive decision: %+v", d)
+		}
+	})
+
+	t.Run("GrantedManifestScopes returns sorted granted subset", func(t *testing.T) {
+		eff := policy.DefaultEffectiveToolsPolicy()
+		got := eff.GrantedManifestScopes([]string{"query:write", "query:read", "metadata:read", "query:read"})
+		if !slices.Equal(got, []string{"metadata:read", "query:read"}) {
+			t.Fatalf("GrantedManifestScopes = %v, want [metadata:read query:read]", got)
+		}
+	})
+
+	t.Run("ValidateDescribeScopes strict fail-closed", func(t *testing.T) {
+		man := bundle.Manifest{
+			Capabilities: bundle.Capabilities{
+				Tools: bundle.ToolsCapability{
+					Scopes: []string{"query:read", "query:write"},
+				},
+			},
+		}
+		validDesc := abi.DescribeResponse{
+			Tools: []abi.ToolSpec{
+				{Name: "execute_query", Scopes: []string{"query:read"}, OptionalScopes: []string{"query:write"}},
+			},
+		}
+		if err := policy.ValidateDescribeScopes(man, validDesc); err != nil {
+			t.Fatalf("expected valid describe scopes, got: %v", err)
+		}
+
+		errCases := []struct {
+			name    string
+			tools   []abi.ToolSpec
+			wantSub string
+		}{
+			{"empty scopes", []abi.ToolSpec{{Name: "t"}}, "at least one scope"},
+			{"undeclared required", []abi.ToolSpec{{Name: "t", Scopes: []string{"admin"}}}, "undeclared scope"},
+			{"undeclared optional", []abi.ToolSpec{{Name: "t", Scopes: []string{"query:read"}, OptionalScopes: []string{"admin"}}}, "undeclared optional scope"},
+			{"duplicate required", []abi.ToolSpec{{Name: "t", Scopes: []string{"query:read", "query:read"}}}, "duplicate scope"},
+			{"duplicate optional", []abi.ToolSpec{{Name: "t", Scopes: []string{"query:read"}, OptionalScopes: []string{"query:write", "query:write"}}}, "duplicate optional scope"},
+			{"overlap required and optional", []abi.ToolSpec{{Name: "t", Scopes: []string{"query:read"}, OptionalScopes: []string{"query:read"}}}, "duplicates required scope"},
+			{"invalid syntax", []abi.ToolSpec{{Name: "t", Scopes: []string{"*:read"}}}, "invalid scope"},
+		}
+		for _, tc := range errCases {
+			t.Run(tc.name, func(t *testing.T) {
+				err := policy.ValidateDescribeScopes(man, abi.DescribeResponse{Tools: tc.tools})
+				if err == nil || !strings.Contains(err.Error(), tc.wantSub) {
+					t.Fatalf("expected error containing %q, got: %v", tc.wantSub, err)
+				}
+			})
+		}
+	})
+
+	t.Run("CheckCapabilities allows partial scope grants but rejects invalid manifest scopes", func(t *testing.T) {
+		man := bundle.Manifest{
+			Capabilities: bundle.Capabilities{
+				Tools: bundle.ToolsCapability{Scopes: []string{"read", "write", "delete"}},
+			},
+		}
+		mod := policy.ModulePolicy{
+			EffectiveTools: policy.DefaultEffectiveToolsPolicy(),
+		}
+		if err := policy.CheckCapabilities(man, mod); err != nil {
+			t.Fatalf("CheckCapabilities should allow full manifest scopes under ro policy: %v", err)
+		}
+
+		badMan := bundle.Manifest{
+			Capabilities: bundle.Capabilities{
+				Tools: bundle.ToolsCapability{Scopes: []string{"*:read"}},
+			},
+		}
+		if err := policy.CheckCapabilities(badMan, mod); err == nil || !strings.Contains(err.Error(), "capabilities.tools.scopes") {
+			t.Fatalf("expected invalid manifest scope error, got: %v", err)
+		}
+	})
 }

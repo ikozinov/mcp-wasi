@@ -264,6 +264,7 @@ func runSingle(ctx context.Context, args []string, stdin io.Reader, stdout, stde
 	fs.SetOutput(stderr)
 	policyPath := fs.String("policy", "", "Path to policy.yaml")
 	moduleID := fs.String("module", "", "Module ID from policy.yaml")
+	readOnly := fs.Bool("read-only", false, "Force read-only tool access across all modules")
 	logLevel := fs.String("log-level", "info", "Log level (info|debug)")
 	if err := fs.Parse(args); err != nil {
 		return err
@@ -279,6 +280,10 @@ func runSingle(ctx context.Context, args []string, stdin io.Reader, stdout, stde
 	pol, err := policy.Load(*policyPath)
 	if err != nil {
 		return err
+	}
+	if *readOnly {
+		pol.ApplyReadOnlyOverride()
+		logger.InfoContext(ctx, "read-only override enabled for all modules")
 	}
 
 	sigCtx, stop := signal.NotifyContext(ctx, syscall.SIGINT, syscall.SIGTERM)
@@ -313,6 +318,7 @@ func runServe(ctx context.Context, args []string, stdin io.Reader, stdout, stder
 	transport := fs.String("transport", "http", "Transport (http|stdio)")
 	addr := fs.String("addr", "127.0.0.1:8080", "HTTP listen address")
 	endpoint := fs.String("endpoint", "/mcp", "Streamable HTTP endpoint path")
+	readOnly := fs.Bool("read-only", false, "Force read-only tool access across all modules")
 	logLevel := fs.String("log-level", "info", "Log level (info|debug)")
 	if err := fs.Parse(args); err != nil {
 		return err
@@ -328,6 +334,10 @@ func runServe(ctx context.Context, args []string, stdin io.Reader, stdout, stder
 	pol, err := policy.Load(*policyPath)
 	if err != nil {
 		return err
+	}
+	if *readOnly {
+		pol.ApplyReadOnlyOverride()
+		logger.InfoContext(ctx, "read-only override enabled for all modules")
 	}
 
 	sigCtx, stop := signal.NotifyContext(ctx, syscall.SIGINT, syscall.SIGTERM)

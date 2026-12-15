@@ -9,6 +9,7 @@ import (
 	"io"
 	"log/slog"
 	"maps"
+	"slices"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -505,7 +506,10 @@ func (m *Module) Init(ctx context.Context, req abi.InitRequest) (abi.InitRespons
 
 	cp := make(map[string]string, len(req.Config))
 	maps.Copy(cp, req.Config)
-	m.savedReq = abi.InitRequest{Config: cp}
+	m.savedReq = abi.InitRequest{
+		Config:        cp,
+		GrantedScopes: slices.Clone(req.GrantedScopes),
+	}
 	m.hasInit = true
 	return resp, nil
 }

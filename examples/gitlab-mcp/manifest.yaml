@@ -19,5 +19,9 @@ capabilities:
       - "GITLAB_MAX_FILE_KB"
   secrets:
     expose_to_guest: []
+  tools:
+    scopes:
+      - "merge_requests:read"
+      - "repository:read"
   resources:
     recommended_memory_mb: 128

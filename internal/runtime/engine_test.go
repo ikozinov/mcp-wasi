@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -250,4 +251,61 @@ func TestModuleNanosleepAndTimeoutRecovery(t *testing.T) {
 			t.Fatalf("unexpected ping response after recovery: %+v", resp)
 		}
 	})
+}
+
+func TestEvilModuleTaintRecoveryPreservesGrantedScopes(t *testing.T) {
+	ctx := t.Context()
+	wasmBytes := loadFixture(t, "evil-module.wasm")
+
+	mod, err := runtime.NewModule(ctx, wasmBytes, runtime.Config{
+		ModuleID:    "evil-scopes",
+		MaxMemoryMB: 64,
+		CallTimeout: 500 * time.Millisecond,
+	})
+	if err != nil {
+		t.Fatalf("NewModule(evil) failed: %v", err)
+	}
+	defer func() { _ = mod.Close(ctx) }()
+
+	wantInit := []string{"read", "fs:write"}
+	if _, initErr := mod.Init(ctx, abi.InitRequest{GrantedScopes: wantInit}); initErr != nil {
+		t.Fatalf("Init failed: %v", initErr)
+	}
+
+	// Verify initial instance received GrantedScopes.
+	resp1, err := mod.CallTool(ctx, abi.CallToolRequest{Name: "evil_granted_scopes"})
+	if err != nil || resp1.IsError {
+		t.Fatalf("evil_granted_scopes before timeout failed: resp=%+v err=%v", resp1, err)
+	}
+	var got1 struct {
+		Init []string `json:"init"`
+		Call []string `json:"call"`
+	}
+	if uErr := json.Unmarshal([]byte(resp1.Content[0].Text), &got1); uErr != nil {
+		t.Fatal(uErr)
+	}
+	if !slices.Equal(got1.Init, wantInit) {
+		t.Fatalf("before timeout init scopes = %v, want %v", got1.Init, wantInit)
+	}
+
+	// Trigger timeout taint.
+	if _, err = mod.CallTool(ctx, abi.CallToolRequest{Name: "evil_infinite_loop"}); err == nil {
+		t.Fatal("expected timeout error from evil_infinite_loop")
+	}
+
+	// Recovered instance must retain exact InitRequest.GrantedScopes.
+	resp2, err := mod.CallTool(ctx, abi.CallToolRequest{Name: "evil_granted_scopes"})
+	if err != nil || resp2.IsError {
+		t.Fatalf("evil_granted_scopes after recovery failed: resp=%+v err=%v", resp2, err)
+	}
+	var got2 struct {
+		Init []string `json:"init"`
+		Call []string `json:"call"`
+	}
+	if uErr := json.Unmarshal([]byte(resp2.Content[0].Text), &got2); uErr != nil {
+		t.Fatal(uErr)
+	}
+	if !slices.Equal(got2.Init, wantInit) {
+		t.Fatalf("after taint recovery init scopes = %v, want %v", got2.Init, wantInit)
+	}
 }

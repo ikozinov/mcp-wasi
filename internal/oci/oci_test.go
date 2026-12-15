@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 
@@ -154,6 +155,9 @@ func TestPushInspectPullLifecycleNexusStrict(t *testing.T) {
 	}
 	if inspectRes.Annotations["io.mcpw.key.id"] != "local-dev" {
 		t.Fatalf("missing io.mcpw.key.id annotation: %+v", inspectRes.Annotations)
+	}
+	if !slices.Equal(inspectRes.Config.Capabilities.Tools.Scopes, expectedBundle.Manifest.Capabilities.Tools.Scopes) {
+		t.Fatalf("inspect tools.scopes = %v, want %v", inspectRes.Config.Capabilities.Tools.Scopes, expectedBundle.Manifest.Capabilities.Tools.Scopes)
 	}
 
 	// Pull by :tag.
@@ -484,6 +488,57 @@ func TestOCISecurityAndNegativeCases(t *testing.T) {
 		ref := fmt.Sprintf("oci://%s/corp/mismatch:1.0.0", mismatchReg.Host())
 		if _, pullErr := client.Pull(ctx, ref); pullErr == nil || !strings.Contains(pullErr.Error(), "oci config metadata mismatch with inner .mcpw manifest") {
 			t.Fatalf("expected config consistency mismatch error, got: %v", pullErr)
+		}
+	})
+
+	t.Run("mismatched tools.scopes in ArtifactConfig rejected", func(t *testing.T) {
+		tamperReg := testutil.NewFakeOCIRegistry(t, testutil.FakeOCIRegistryOptions{
+			NexusStrict: true,
+			AuthMode:    "none",
+		})
+		cfg := oci.ArtifactConfig{
+			SchemaVersion: expectedBundle.Manifest.SchemaVersion,
+			Name:          expectedBundle.Manifest.Name,
+			Version:       expectedBundle.Manifest.Version,
+			ABIVersion:    expectedBundle.Manifest.ABIVersion,
+			WasmSHA256:    expectedBundle.Manifest.WasmSHA256,
+			BuiltAt:       expectedBundle.Manifest.BuiltAt,
+			Signature:     oci.ArtifactSignature{KeyID: expectedBundle.Signature.KeyID, Algorithm: expectedBundle.Signature.Algorithm},
+			Capabilities: oci.ArtifactCapabilities{
+				Tools: oci.ArtifactToolsCapability{
+					Scopes: []string{"read", "write"},
+				},
+			},
+		}
+		cfgBytes, _ := json.Marshal(cfg)
+		cfgDigest := sha256DigestStr(cfgBytes)
+		tamperReg.PutRawBlob(cfgDigest, cfgBytes)
+
+		layerDigest := sha256DigestStr(rawBundle)
+		tamperReg.PutRawBlob(layerDigest, rawBundle)
+
+		man := ocispec.Manifest{
+			SchemaVersion: 2,
+			MediaType:     oci.MediaTypeManifest,
+			Config: ocispec.Descriptor{
+				MediaType: oci.MediaTypeConfig,
+				Digest:    digest.Digest(cfgDigest),
+				Size:      int64(len(cfgBytes)),
+			},
+			Layers: []ocispec.Descriptor{
+				{
+					MediaType: oci.MediaTypeBundleLayer,
+					Digest:    digest.Digest(layerDigest),
+					Size:      int64(len(rawBundle)),
+				},
+			},
+		}
+		rawMan, _ := json.Marshal(man)
+		tamperReg.PutRawManifest("corp/tamper-scopes", "1.0.0", oci.MediaTypeManifest, rawMan)
+
+		ref := fmt.Sprintf("oci://%s/corp/tamper-scopes:1.0.0", tamperReg.Host())
+		if _, pullErr := client.Pull(ctx, ref); pullErr == nil || !strings.Contains(pullErr.Error(), "tools.scopes") {
+			t.Fatalf("expected tools.scopes mismatch error on Pull, got: %v", pullErr)
 		}
 	})
 }

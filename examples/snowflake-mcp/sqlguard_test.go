@@ -1,8 +1,13 @@
 package main
 
 import (
+	"encoding/json"
+	"io"
+	"net/http"
 	"strings"
 	"testing"
+
+	"github.com/ikozinov/mcp-wasi/sdk/guest"
 )
 
 func TestValidateSQL_ReadOnlyAllowed(t *testing.T) {
@@ -43,28 +48,28 @@ func TestValidateSQL_ReadOnlyBlocked(t *testing.T) {
 		{"SELECT 'unterminated", "unterminated string literal"},
 		{`SELECT "unterminated`, "unterminated quoted identifier"},
 		{"SELECT $$unterminated", "unterminated dollar-quoted"},
-		{"INSERT INTO t VALUES (1)", "SNOWFLAKE_READ_ONLY=false"},
-		{"UPDATE t SET a = 1", "SNOWFLAKE_READ_ONLY=false"},
-		{"DELETE FROM t", "SNOWFLAKE_READ_ONLY=false"},
-		{"MERGE INTO t USING s ON t.id = s.id WHEN MATCHED THEN DELETE", "SNOWFLAKE_READ_ONLY=false"},
-		{"DROP TABLE t", "SNOWFLAKE_READ_ONLY=false"},
-		{"CREATE TABLE t (id INT)", "SNOWFLAKE_READ_ONLY=false"},
-		{"ALTER TABLE t ADD COLUMN c INT", "SNOWFLAKE_READ_ONLY=false"},
-		{"TRUNCATE TABLE t", "SNOWFLAKE_READ_ONLY=false"},
-		{"GRANT SELECT ON TABLE t TO ROLE r", "SNOWFLAKE_READ_ONLY=false"},
-		{"REVOKE SELECT ON TABLE t FROM ROLE r", "SNOWFLAKE_READ_ONLY=false"},
-		{"COPY INTO t FROM @stage", "SNOWFLAKE_READ_ONLY=false"},
-		{"PUT file:///tmp/a @stage", "SNOWFLAKE_READ_ONLY=false"},
-		{"GET @stage file:///tmp/", "SNOWFLAKE_READ_ONLY=false"},
-		{"CALL my_proc()", "SNOWFLAKE_READ_ONLY=false"},
-		{"EXECUTE IMMEDIATE 'SELECT 1'", "SNOWFLAKE_READ_ONLY=false"},
-		{"USE WAREHOUSE wh", "SNOWFLAKE_READ_ONLY=false"},
-		{"SET x = 1", "SNOWFLAKE_READ_ONLY=false"},
-		{"BEGIN", "SNOWFLAKE_READ_ONLY=false"},
-		{"COMMIT", "SNOWFLAKE_READ_ONLY=false"},
-		{"ROLLBACK", "SNOWFLAKE_READ_ONLY=false"},
-		{"WITH cte AS (SELECT 1) DELETE FROM t", "SNOWFLAKE_READ_ONLY=false"},
-		{"(SELECT 1)", "SNOWFLAKE_READ_ONLY=false"},
+		{"INSERT INTO t VALUES (1)", "query:write"},
+		{"UPDATE t SET a = 1", "query:write"},
+		{"DELETE FROM t", "query:write"},
+		{"MERGE INTO t USING s ON t.id = s.id WHEN MATCHED THEN DELETE", "query:write"},
+		{"DROP TABLE t", "query:write"},
+		{"CREATE TABLE t (id INT)", "query:write"},
+		{"ALTER TABLE t ADD COLUMN c INT", "query:write"},
+		{"TRUNCATE TABLE t", "query:write"},
+		{"GRANT SELECT ON TABLE t TO ROLE r", "query:write"},
+		{"REVOKE SELECT ON TABLE t FROM ROLE r", "query:write"},
+		{"COPY INTO t FROM @stage", "query:write"},
+		{"PUT file:///tmp/a @stage", "query:write"},
+		{"GET @stage file:///tmp/", "query:write"},
+		{"CALL my_proc()", "query:write"},
+		{"EXECUTE IMMEDIATE 'SELECT 1'", "query:write"},
+		{"USE WAREHOUSE wh", "query:write"},
+		{"SET x = 1", "query:write"},
+		{"BEGIN", "query:write"},
+		{"COMMIT", "query:write"},
+		{"ROLLBACK", "query:write"},
+		{"WITH cte AS (SELECT 1) DELETE FROM t", "query:write"},
+		{"(SELECT 1)", "query:write"},
 	}
 
 	for _, tc := range blocked {
@@ -156,5 +161,61 @@ func TestQuoteLikeLiteral(t *testing.T) {
 	}
 	if _, err := quoteLikeLiteral("bad\x00pat"); err == nil {
 		t.Fatal("expected NUL in LIKE pattern to fail")
+	}
+}
+
+type roundTripFunc func(*http.Request) (*http.Response, error)
+
+func (f roundTripFunc) RoundTrip(r *http.Request) (*http.Response, error) {
+	return f(r)
+}
+
+func TestHandleExecuteQuery_GrantedScopes(t *testing.T) {
+	var httpCalls int
+	client, err := NewClient(Config{Account: "org-acct", MaxRows: 100}, &http.Client{
+		Transport: roundTripFunc(func(_ *http.Request) (*http.Response, error) {
+			httpCalls++
+			body := `{"statementHandle":"h-1","resultSetMetaData":{"numRows":1,"rowType":[{"name":"N","type":"FIXED"}]},"data":[["1"]]}`
+			return &http.Response{
+				StatusCode: http.StatusOK,
+				Header:     make(http.Header),
+				Body:       io.NopCloser(strings.NewReader(body)),
+			}, nil
+		}),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	app := &snowflakeApp{
+		cfg:    Config{Account: "org-acct", MaxRows: 100},
+		client: client,
+	}
+
+	rawArgs, _ := json.Marshal(map[string]any{"sql": "INSERT INTO t VALUES (1)"})
+
+	// 1. Only query:read granted -> sqlguard blocks locally without HTTP call.
+	roResp := app.handleExecuteQuery(guest.CallRequest{
+		Name:          "execute_query",
+		Raw:           rawArgs,
+		GrantedScopes: []string{"query:read"},
+	})
+	if !roResp.IsError || !strings.Contains(roResp.Error, "query:write") {
+		t.Fatalf("expected sqlguard block with query:write hint, got: %+v", roResp)
+	}
+	if httpCalls != 0 {
+		t.Fatalf("expected 0 HTTP calls in RO mode, got %d", httpCalls)
+	}
+
+	// 2. query:read + query:write granted -> write passes sqlguard and executes HTTP call.
+	rwResp := app.handleExecuteQuery(guest.CallRequest{
+		Name:          "execute_query",
+		Raw:           rawArgs,
+		GrantedScopes: []string{"query:read", "query:write"},
+	})
+	if rwResp.IsError {
+		t.Fatalf("expected INSERT to succeed when query:write granted, got: %+v", rwResp)
+	}
+	if httpCalls != 1 {
+		t.Fatalf("expected 1 HTTP call in RW mode, got %d", httpCalls)
 	}
 }

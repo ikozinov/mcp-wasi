@@ -12,6 +12,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -484,6 +485,13 @@ func verifyConfigConsistency(cfg ArtifactConfig, b *bundle.Bundle) error {
 	}
 	if cfg.Signature.Algorithm != b.Signature.Algorithm {
 		return fmt.Errorf("oci config metadata mismatch with inner .mcpw manifest: algorithm %q != %q", cfg.Signature.Algorithm, b.Signature.Algorithm)
+	}
+	cfgScopes := slices.Clone(cfg.Capabilities.Tools.Scopes)
+	manScopes := slices.Clone(b.Manifest.Capabilities.Tools.Scopes)
+	slices.Sort(cfgScopes)
+	slices.Sort(manScopes)
+	if !slices.Equal(cfgScopes, manScopes) {
+		return fmt.Errorf("oci config metadata mismatch with inner .mcpw manifest: tools.scopes %v != %v", cfgScopes, manScopes)
 	}
 	return nil
 }

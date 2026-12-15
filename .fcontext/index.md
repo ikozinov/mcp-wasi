@@ -3,7 +3,7 @@ type: Index
 title: "mcp-wasi Knowledge Graph Index"
 status: active
 created_at: 2026-12-14
-updated_at: 2026-12-14
+updated_at: 2026-12-15
 tags: [index, okf, mcp-wasi]
 ---
 
@@ -25,6 +25,7 @@ tags: [index, okf, mcp-wasi]
 - [ADR-003: Формат подписанного бандла `.mcpw` и безопасное In-Place обновление](./_topics/adr-003-bundle-and-inplace-update.md)
 - [ADR-004: Стратегия тестирования с фейками, статический анализ Go/WASI и архитектурные линтеры](./_topics/adr-004-quality-testing-linting.md)
 - [ADR-005: Хранение и дистрибуция бандлов `.mcpw` в стандартных OCI-реестрах](./_topics/adr-005-oci-bundle-distribution.md)
+- [ADR-006: Модель доступа к тулам (`Tool Scopes`, режимы `ro`/`rw`/`full`, адаптивные Guards и MCP `ToolAnnotations`)](./_topics/adr-006-tool-scopes-and-access-control.md)
 - [Анализ эталонных серверов `mcp-servers-go` и план портирования `confl-mcp` / `jira-mcp`](./_topics/reference-mcp-servers-analysis.md)
 
 ## Спецификации и задачи (`_requirements/`)
@@ -50,3 +51,7 @@ tags: [index, okf, mcp-wasi]
   - [TASK-014](./_requirements/docs/TASK-014.md) `[P1]` — Расширение `internal/bundle` и пакет `internal/oci` (`oras-go v2`, Auth, TLS, Fake Registry с Nexus-strict)
   - [TASK-015](./_requirements/docs/TASK-015.md) `[P1]` — CLI-команды `push`, `pull`, `inspect` и поддержка `oci://` в `verify` + CLI-тесты
   - [TASK-016](./_requirements/docs/TASK-016.md) `[P1]` — E2E-тесты OCI (+ живой in-place update), `README.md`/`Taskfile.yml` и живое демо на `ghcr.io/ikozinov`
+- **[REQ-006](./_requirements/docs/REQ-006.md)** `[P1]` — Контроль доступа к инструментам (`Tool Scopes`, режимы `ro`/`rw`/`full`, адаптивные Guards `OptionalScopes`, MCP `ToolAnnotations` и CLI `--read-only`)
+  - [TASK-017](./_requirements/docs/TASK-017.md) `[P1]` — Фундамент `Tool Scopes` (`internal/abi`, `sdk/guest`, `internal/bundle`, `internal/oci`, `internal/policy`)
+  - [TASK-018](./_requirements/docs/TASK-018.md) `[P1]` — Исполнение в `internal/runtime` (taint recovery), `internal/updater` (fail-closed enforcement), `internal/mcphost` (`ToolAnnotations`) и CLI (`--read-only`, `inspect`)
+  - [TASK-019](./_requirements/docs/TASK-019.md) `[P1]` — Миграция 5 эталонных серверов (`snowflake-mcp` без `SNOWFLAKE_READ_ONLY`), фикстур, конфигов, E2E-тестов и `README.md`

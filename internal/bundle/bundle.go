@@ -450,6 +450,16 @@ func validateManifestFields(m Manifest) error {
 	if strings.TrimSpace(m.Version) == "" {
 		return errors.New("manifest version is required")
 	}
+	seenScopes := make(map[string]struct{}, len(m.Capabilities.Tools.Scopes))
+	for _, s := range m.Capabilities.Tools.Scopes {
+		if err := abi.ValidateScope(s); err != nil {
+			return fmt.Errorf("invalid manifest capabilities.tools.scopes entry %q: %w", s, err)
+		}
+		if _, dup := seenScopes[s]; dup {
+			return fmt.Errorf("duplicate manifest capabilities.tools.scopes entry %q", s)
+		}
+		seenScopes[s] = struct{}{}
+	}
 	return nil
 }
 

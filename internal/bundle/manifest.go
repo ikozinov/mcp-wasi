@@ -23,7 +23,13 @@ type Capabilities struct {
 	Config    ConfigCapability    `yaml:"config,omitempty"`
 	Secrets   SecretsCapability   `yaml:"secrets,omitempty"`
 	FS        FSCapability        `yaml:"fs,omitempty"`
+	Tools     ToolsCapability     `yaml:"tools,omitempty"`
 	Resources ResourcesCapability `yaml:"resources,omitempty"`
+}
+
+// ToolsCapability declares the complete inventory of scopes that tools in this module may use.
+type ToolsCapability struct {
+	Scopes []string `yaml:"scopes,omitempty"`
 }
 
 // HTTPCapability declares allowed domains, config-bound self-hosted domains, and auth profiles.

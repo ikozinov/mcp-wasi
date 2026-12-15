@@ -11,6 +11,11 @@ func init() {
 	s.AddTool(guest.ToolSpec{
 		Name:        "hello_world",
 		Description: "Return a friendly greeting",
+		Scopes:      []string{"read"},
+		Annotations: &guest.ToolAnnotations{
+			IdempotentHint: new(true),
+			OpenWorldHint:  new(false),
+		},
 		InputSchema: guest.ObjectSchema(map[string]guest.PropertySchema{
 			"name": guest.StringProp("Name to greet"),
 		}),

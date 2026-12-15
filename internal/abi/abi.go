@@ -54,11 +54,23 @@ type DescribeResponse struct {
 	ResourceTemplates []ResourceTemplateSpec `json:"resource_templates,omitempty"`
 }
 
+// ToolAnnotations mirrors standard MCP ToolAnnotation metadata emitted by guests.
+type ToolAnnotations struct {
+	Title           string `json:"title,omitempty"`
+	ReadOnlyHint    *bool  `json:"read_only_hint,omitempty"`
+	DestructiveHint *bool  `json:"destructive_hint,omitempty"`
+	IdempotentHint  *bool  `json:"idempotent_hint,omitempty"`
+	OpenWorldHint   *bool  `json:"open_world_hint,omitempty"`
+}
+
 // ToolSpec defines a tool exposed by a guest module.
 type ToolSpec struct {
-	Name        string          `json:"name"`
-	Description string          `json:"description,omitempty"`
-	InputSchema json.RawMessage `json:"input_schema"`
+	Name           string           `json:"name"`
+	Description    string           `json:"description,omitempty"`
+	InputSchema    json.RawMessage  `json:"input_schema"`
+	Scopes         []string         `json:"scopes,omitempty"`
+	OptionalScopes []string         `json:"optional_scopes,omitempty"`
+	Annotations    *ToolAnnotations `json:"annotations,omitempty"`
 }
 
 // ResourceTemplateSpec defines an MCP resource template exposed by a guest module.
@@ -69,9 +81,11 @@ type ResourceTemplateSpec struct {
 	MIMEType    string `json:"mime_type,omitempty"`
 }
 
-// InitRequest passes allowed non-secret config (and opt-in exposed secrets) to mcp_init.
+// InitRequest passes allowed non-secret config (and opt-in exposed secrets)
+// alongside host-granted tool scopes to mcp_init.
 type InitRequest struct {
-	Config map[string]string `json:"config,omitempty"`
+	Config        map[string]string `json:"config,omitempty"`
+	GrantedScopes []string          `json:"granted_scopes,omitempty"`
 }
 
 // InitResponse is returned by mcp_init.
@@ -82,8 +96,9 @@ type InitResponse struct {
 
 // CallToolRequest is passed to mcp_call_tool.
 type CallToolRequest struct {
-	Name      string          `json:"name"`
-	Arguments json.RawMessage `json:"arguments,omitempty"`
+	Name          string          `json:"name"`
+	Arguments     json.RawMessage `json:"arguments,omitempty"`
+	GrantedScopes []string        `json:"granted_scopes,omitempty"`
 }
 
 // ContentBlock represents an output item in CallToolResponse.

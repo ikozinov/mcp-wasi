@@ -69,6 +69,7 @@ func registerPageTools(s *guest.Server, h *conflHolder) {
 	s.AddTool(guest.ToolSpec{
 		Name:        "confluence_get_page",
 		Description: "Get content of a specific Confluence page by its ID, or by its title and space key",
+		Scopes:      []string{"pages:read"},
 		InputSchema: guest.ObjectSchema(map[string]guest.PropertySchema{
 			"page_id":             guest.StringProp("Confluence page ID, full page URL, or numeric ID"),
 			"title":               guest.StringProp("Exact page title (use with space_key)"),
@@ -81,6 +82,7 @@ func registerPageTools(s *guest.Server, h *conflHolder) {
 	s.AddTool(guest.ToolSpec{
 		Name:        "confluence_get_page_history",
 		Description: "Get a historical version of a specific Confluence page",
+		Scopes:      []string{"pages:read"},
 		InputSchema: guest.ObjectSchema(map[string]guest.PropertySchema{
 			"page_id":             guest.StringProp("Confluence page ID", true),
 			"version":             guest.StringProp("Version number (>= 1)", true),
@@ -91,6 +93,7 @@ func registerPageTools(s *guest.Server, h *conflHolder) {
 	s.AddTool(guest.ToolSpec{
 		Name:        "confluence_get_page_diff",
 		Description: "Get a unified diff between two versions of a Confluence page",
+		Scopes:      []string{"pages:read"},
 		InputSchema: guest.ObjectSchema(map[string]guest.PropertySchema{
 			"page_id":      guest.StringProp("Confluence page ID", true),
 			"from_version": guest.StringProp("Source version number", true),
@@ -101,6 +104,7 @@ func registerPageTools(s *guest.Server, h *conflHolder) {
 	s.AddTool(guest.ToolSpec{
 		Name:        "confluence_search",
 		Description: "Search Confluence content using simple terms or CQL",
+		Scopes:      []string{"pages:read"},
 		InputSchema: guest.ObjectSchema(map[string]guest.PropertySchema{
 			"query":         guest.StringProp("Simple text or CQL query", true),
 			"limit":         guest.StringProp("Maximum number of results (1-50), default 10"),
@@ -111,6 +115,7 @@ func registerPageTools(s *guest.Server, h *conflHolder) {
 	s.AddTool(guest.ToolSpec{
 		Name:        "confluence_search_user",
 		Description: "Search Confluence users using CQL",
+		Scopes:      []string{"users:read"},
 		InputSchema: guest.ObjectSchema(map[string]guest.PropertySchema{
 			"query":      guest.StringProp("Simple name or user CQL query", true),
 			"limit":      guest.StringProp("Maximum number of results (1-50), default 10"),
@@ -123,6 +128,7 @@ func registerCommentTools(s *guest.Server, h *conflHolder) {
 	s.AddTool(guest.ToolSpec{
 		Name:        "confluence_get_comments",
 		Description: "Get comments for a specific Confluence page",
+		Scopes:      []string{"comments:read"},
 		InputSchema: guest.ObjectSchema(map[string]guest.PropertySchema{
 			"page_id": guest.StringProp("Confluence page ID", true),
 		}),
@@ -131,6 +137,7 @@ func registerCommentTools(s *guest.Server, h *conflHolder) {
 	s.AddTool(guest.ToolSpec{
 		Name:        "confluence_add_comment",
 		Description: "Add a comment to a Confluence page (Markdown body)",
+		Scopes:      []string{"comments:write"},
 		InputSchema: guest.ObjectSchema(map[string]guest.PropertySchema{
 			"page_id": guest.StringProp("Page ID", true),
 			"body":    guest.StringProp("Comment content in Markdown", true),
@@ -140,6 +147,7 @@ func registerCommentTools(s *guest.Server, h *conflHolder) {
 	s.AddTool(guest.ToolSpec{
 		Name:        "confluence_reply_to_comment",
 		Description: "Reply to an existing comment thread",
+		Scopes:      []string{"comments:write"},
 		InputSchema: guest.ObjectSchema(map[string]guest.PropertySchema{
 			"comment_id": guest.StringProp("Parent comment ID", true),
 			"body":       guest.StringProp("Reply content in Markdown", true),
@@ -149,6 +157,7 @@ func registerCommentTools(s *guest.Server, h *conflHolder) {
 	s.AddTool(guest.ToolSpec{
 		Name:        "confluence_get_inline_comments",
 		Description: "Get all inline comments for a Confluence page",
+		Scopes:      []string{"comments:read"},
 		InputSchema: guest.ObjectSchema(map[string]guest.PropertySchema{
 			"page_id": guest.StringProp("Page ID", true),
 		}),
@@ -157,6 +166,7 @@ func registerCommentTools(s *guest.Server, h *conflHolder) {
 	s.AddTool(guest.ToolSpec{
 		Name:        "confluence_add_inline_comment",
 		Description: "Add an inline comment anchored to a text selection",
+		Scopes:      []string{"comments:write"},
 		InputSchema: guest.ObjectSchema(map[string]guest.PropertySchema{
 			"page_id":                    guest.StringProp("Page ID", true),
 			"body":                       guest.StringProp("Comment content in Markdown", true),
@@ -171,6 +181,7 @@ func registerAttachmentTools(s *guest.Server, h *conflHolder) {
 	s.AddTool(guest.ToolSpec{
 		Name:        "confluence_get_attachments",
 		Description: "List attachments for a Confluence page or blog post",
+		Scopes:      []string{"attachments:read"},
 		InputSchema: guest.ObjectSchema(map[string]guest.PropertySchema{
 			"content_id": guest.StringProp("Page or blog post ID", true),
 			"start":      guest.StringProp("Pagination start index, default 0"),
@@ -183,6 +194,7 @@ func registerAttachmentTools(s *guest.Server, h *conflHolder) {
 	s.AddTool(guest.ToolSpec{
 		Name:        "confluence_upload_attachment",
 		Description: "Upload an attachment to Confluence content (file_path or content_base64)",
+		Scopes:      []string{"attachments:write"},
 		InputSchema: guest.ObjectSchema(map[string]guest.PropertySchema{
 			"content_id":     guest.StringProp("Page or blog post ID", true),
 			"file_path":      guest.StringProp("Server-readable file path (under /uploads mount)"),
@@ -196,6 +208,7 @@ func registerAttachmentTools(s *guest.Server, h *conflHolder) {
 	s.AddTool(guest.ToolSpec{
 		Name:        "confluence_upload_attachments",
 		Description: "Upload multiple attachments from comma-separated file paths",
+		Scopes:      []string{"attachments:write"},
 		InputSchema: guest.ObjectSchema(map[string]guest.PropertySchema{
 			"content_id": guest.StringProp("Page or blog post ID", true),
 			"file_paths": guest.StringProp("Comma-separated file paths", true),
@@ -207,6 +220,7 @@ func registerAttachmentTools(s *guest.Server, h *conflHolder) {
 	s.AddTool(guest.ToolSpec{
 		Name:        "confluence_download_attachment",
 		Description: "Download an attachment as base64 JSON (max 50 MB)",
+		Scopes:      []string{"attachments:read"},
 		InputSchema: guest.ObjectSchema(map[string]guest.PropertySchema{
 			"attachment_id": guest.StringProp("Attachment ID (e.g. att123)", true),
 		}),
@@ -215,6 +229,7 @@ func registerAttachmentTools(s *guest.Server, h *conflHolder) {
 	s.AddTool(guest.ToolSpec{
 		Name:        "confluence_download_content_attachments",
 		Description: "Download all attachments for content as base64 JSON (skips files > 50 MB)",
+		Scopes:      []string{"attachments:read"},
 		InputSchema: guest.ObjectSchema(map[string]guest.PropertySchema{
 			"content_id": guest.StringProp("Page or blog post ID", true),
 		}),
@@ -223,6 +238,7 @@ func registerAttachmentTools(s *guest.Server, h *conflHolder) {
 	s.AddTool(guest.ToolSpec{
 		Name:        "confluence_delete_attachment",
 		Description: "Permanently delete an attachment and all its versions",
+		Scopes:      []string{"attachments:delete"},
 		InputSchema: guest.ObjectSchema(map[string]guest.PropertySchema{
 			"attachment_id": guest.StringProp("Attachment ID", true),
 		}),
@@ -231,6 +247,7 @@ func registerAttachmentTools(s *guest.Server, h *conflHolder) {
 	s.AddTool(guest.ToolSpec{
 		Name:        "confluence_get_page_images",
 		Description: "Get image attachments for a page as base64 JSON (skips files > 50 MB)",
+		Scopes:      []string{"attachments:read"},
 		InputSchema: guest.ObjectSchema(map[string]guest.PropertySchema{
 			"content_id": guest.StringProp("Page or blog post ID", true),
 		}),

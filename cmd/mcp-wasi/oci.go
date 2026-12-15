@@ -281,6 +281,7 @@ func printInspectHuman(w io.Writer, res oci.InspectResult) {
 	_, _ = fmt.Fprintf(w, "  config.optional:             %v\n", caps.Config.Optional)
 	_, _ = fmt.Fprintf(w, "  secrets.expose_to_guest:     %v\n", caps.Secrets.ExposeToGuest)
 	_, _ = fmt.Fprintf(w, "  fs.mounts:                   %v\n", caps.FS.Mounts)
+	_, _ = fmt.Fprintf(w, "  tools.scopes:                %v\n", caps.Tools.Scopes)
 	_, _ = fmt.Fprintf(w, "  resources.recommended_mem:   %d MiB\n", caps.Resources.RecommendedMemoryMB)
 
 	if len(res.Annotations) > 0 {

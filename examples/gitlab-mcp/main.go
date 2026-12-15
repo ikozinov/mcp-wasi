@@ -72,6 +72,7 @@ func registerGitLabTools(s *guest.Server, h *gitlabHolder) {
 	s.AddTool(guest.ToolSpec{
 		Name:        "get_merge_request",
 		Description: "Get detailed information about a GitLab merge request.",
+		Scopes:      []string{"merge_requests:read"},
 		InputSchema: guest.ObjectSchema(map[string]guest.PropertySchema{
 			"project_id":        guest.StringProp("GitLab project ID (e.g. '12345') or path (e.g. 'group/subgroup/project')", true),
 			"merge_request_iid": guest.IntProp("Internal IID of the merge request (> 0)", true),
@@ -81,6 +82,7 @@ func registerGitLabTools(s *guest.Server, h *gitlabHolder) {
 	s.AddTool(guest.ToolSpec{
 		Name:        "get_merge_request_diffs",
 		Description: "Get paginated file diffs for a GitLab merge request.",
+		Scopes:      []string{"merge_requests:read"},
 		InputSchema: guest.ObjectSchema(map[string]guest.PropertySchema{
 			"project_id":        guest.StringProp("GitLab project ID (e.g. '12345') or path (e.g. 'group/project')", true),
 			"merge_request_iid": guest.IntProp("Internal IID of the merge request (> 0)", true),
@@ -93,6 +95,7 @@ func registerGitLabTools(s *guest.Server, h *gitlabHolder) {
 	s.AddTool(guest.ToolSpec{
 		Name:        "get_file_contents",
 		Description: "Get metadata and decoded text contents of a file from a GitLab repository (rejects binary and oversized files).",
+		Scopes:      []string{"repository:read"},
 		InputSchema: guest.ObjectSchema(map[string]guest.PropertySchema{
 			"project_id": guest.StringProp("GitLab project ID (e.g. '12345') or path (e.g. 'group/project')", true),
 			"file_path":  guest.StringProp("Path to the file inside the repository (e.g. 'cmd/main.go')", true),
@@ -103,6 +106,7 @@ func registerGitLabTools(s *guest.Server, h *gitlabHolder) {
 	s.AddTool(guest.ToolSpec{
 		Name:        "list_merge_request_discussions",
 		Description: "List paginated discussion threads for a GitLab merge request.",
+		Scopes:      []string{"merge_requests:read"},
 		InputSchema: guest.ObjectSchema(map[string]guest.PropertySchema{
 			"project_id":        guest.StringProp("GitLab project ID (e.g. '12345') or path (e.g. 'group/project')", true),
 			"merge_request_iid": guest.IntProp("Internal IID of the merge request (> 0)", true),

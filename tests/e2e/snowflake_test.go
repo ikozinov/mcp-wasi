@@ -43,11 +43,15 @@ capabilities:
       - "SNOWFLAKE_DATABASE"
       - "SNOWFLAKE_SCHEMA"
       - "SNOWFLAKE_ROLE"
-      - "SNOWFLAKE_READ_ONLY"
       - "SNOWFLAKE_TIMEOUT_SEC"
       - "SNOWFLAKE_MAX_ROWS"
   secrets:
     expose_to_guest: []
+  tools:
+    scopes:
+      - "metadata:read"
+      - "query:read"
+      - "query:write"
 `
 
 type recordedSnowflakeStatement struct {
@@ -288,8 +292,6 @@ modules:
         value: "PUBLIC"
       SNOWFLAKE_ROLE:
         value: "E2E_ROLE"
-      SNOWFLAKE_READ_ONLY:
-        value: "true"
       SNOWFLAKE_TIMEOUT_SEC:
         value: "60"
       SNOWFLAKE_MAX_ROWS:
@@ -315,11 +317,11 @@ modules:
   snowflake_rw:
     bundle: %q
     enabled: false
+    tools:
+      mode: "rw"
     config:
       SNOWFLAKE_ACCOUNT:
         from_provider: "E2E_SNOWFLAKE_ACCOUNT"
-      SNOWFLAKE_READ_ONLY:
-        value: "false"
       SNOWFLAKE_TIMEOUT_SEC:
         value: "1"
     secrets:
@@ -379,6 +381,23 @@ func TestE2ESnowflakeRunStdio(t *testing.T) {
 			},
 		}); initErr != nil {
 			t.Fatal(initErr)
+		}
+
+		// 0. In default ro mode, execute_query reports readOnlyHint=true, destructiveHint=false.
+		listRO, err := c.ListTools(ctx, mcp.ListToolsRequest{})
+		if err != nil {
+			t.Fatalf("ListTools(ro): %v", err)
+		}
+		var execRO *mcp.Tool
+		for i := range listRO.Tools {
+			if listRO.Tools[i].Name == "snowflake_execute_query" {
+				execRO = &listRO.Tools[i]
+				break
+			}
+		}
+		if execRO == nil || execRO.Annotations.ReadOnlyHint == nil || !*execRO.Annotations.ReadOnlyHint ||
+			execRO.Annotations.DestructiveHint == nil || *execRO.Annotations.DestructiveHint {
+			t.Fatalf("expected snowflake_execute_query RO annotations (readOnly=true, destructive=false), got: %+v", execRO)
 		}
 
 		// 1. Sync 200 Markdown + jsonv2 date/timestamp decoding.
@@ -482,7 +501,7 @@ func TestE2ESnowflakeRunStdio(t *testing.T) {
 		if err != nil || !dropRes.IsError {
 			t.Fatalf("expected DROP TABLE to be blocked by read-only guard, got res=%+v err=%v", dropRes, err)
 		}
-		if !strings.Contains(dropRes.Content[0].(mcp.TextContent).Text, "SNOWFLAKE_READ_ONLY=false") {
+		if !strings.Contains(dropRes.Content[0].(mcp.TextContent).Text, "query:write") {
 			t.Fatalf("unexpected read-only guard error: %s", dropRes.Content[0].(mcp.TextContent).Text)
 		}
 		fake.mu.Lock()
@@ -576,6 +595,22 @@ func TestE2ESnowflakeRunStdio(t *testing.T) {
 			t.Fatal(initErr)
 		}
 
+		listRW, err := c.ListTools(ctx, mcp.ListToolsRequest{})
+		if err != nil {
+			t.Fatalf("ListTools(rw): %v", err)
+		}
+		var execRW *mcp.Tool
+		for i := range listRW.Tools {
+			if listRW.Tools[i].Name == "execute_query" {
+				execRW = &listRW.Tools[i]
+				break
+			}
+		}
+		if execRW == nil || execRW.Annotations.ReadOnlyHint == nil || *execRW.Annotations.ReadOnlyHint ||
+			execRW.Annotations.DestructiveHint == nil || !*execRW.Annotations.DestructiveHint {
+			t.Fatalf("expected execute_query RW annotations (readOnly=false, destructive=true), got: %+v", execRW)
+		}
+
 		insRes, err := c.CallTool(ctx, mcp.CallToolRequest{
 			Params: mcp.CallToolParams{
 				Name:      "execute_query",
@@ -583,7 +618,7 @@ func TestE2ESnowflakeRunStdio(t *testing.T) {
 			},
 		})
 		if err != nil || insRes.IsError || !strings.Contains(insRes.Content[0].(mcp.TextContent).Text, "number of rows inserted") {
-			t.Fatalf("expected INSERT allowed with SNOWFLAKE_READ_ONLY=false, got res=%+v err=%v", insRes, err)
+			t.Fatalf("expected INSERT allowed with tools.mode=rw, got res=%+v err=%v", insRes, err)
 		}
 
 		toRes, err := c.CallTool(ctx, mcp.CallToolRequest{
@@ -605,6 +640,61 @@ func TestE2ESnowflakeRunStdio(t *testing.T) {
 		fake.mu.Unlock()
 		if len(cancels) != 1 || cancels[0] != "h-e2e-timeout" {
 			t.Fatalf("expected cancel for h-e2e-timeout, got: %v", cancels)
+		}
+	})
+
+	t.Run("rw policy overridden by CLI --read-only reverts execute_query to RO", func(t *testing.T) {
+		c, err := client.NewStdioMCPClient(binPath(t), env, "run", "--policy", polPath, "--module", "snowflake_rw", "--read-only")
+		if err != nil {
+			t.Fatalf("NewStdioMCPClient(--read-only): %v", err)
+		}
+		defer c.Close()
+		if startErr := c.Start(ctx); startErr != nil {
+			t.Fatal(startErr)
+		}
+		if _, initErr := c.Initialize(ctx, mcp.InitializeRequest{
+			Params: mcp.InitializeParams{
+				ProtocolVersion: mcp.LATEST_PROTOCOL_VERSION,
+				ClientInfo:      mcp.Implementation{Name: "e2e-snowflake-ro-cli", Version: "1.0.0"},
+			},
+		}); initErr != nil {
+			t.Fatal(initErr)
+		}
+
+		listRes, err := c.ListTools(ctx, mcp.ListToolsRequest{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		var execTool *mcp.Tool
+		for i := range listRes.Tools {
+			if listRes.Tools[i].Name == "execute_query" {
+				execTool = &listRes.Tools[i]
+				break
+			}
+		}
+		if execTool == nil || execTool.Annotations.ReadOnlyHint == nil || !*execTool.Annotations.ReadOnlyHint ||
+			execTool.Annotations.DestructiveHint == nil || *execTool.Annotations.DestructiveHint {
+			t.Fatalf("expected execute_query annotations clamped back to RO under --read-only, got: %+v", execTool)
+		}
+
+		fake.mu.Lock()
+		before := len(fake.statements)
+		fake.mu.Unlock()
+
+		insRes, err := c.CallTool(ctx, mcp.CallToolRequest{
+			Params: mcp.CallToolParams{
+				Name:      "execute_query",
+				Arguments: map[string]any{"sql": "INSERT INTO t VALUES (1)"},
+			},
+		})
+		if err != nil || !insRes.IsError || !strings.Contains(insRes.Content[0].(mcp.TextContent).Text, "query:write") {
+			t.Fatalf("expected INSERT blocked by sqlguard under --read-only, got res=%+v err=%v", insRes, err)
+		}
+		fake.mu.Lock()
+		after := len(fake.statements)
+		fake.mu.Unlock()
+		if after != before {
+			t.Fatalf("expected no HTTP request to Fake Snowflake when --read-only blocks INSERT (%d -> %d)", before, after)
 		}
 	})
 }

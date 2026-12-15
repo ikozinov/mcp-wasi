@@ -6,6 +6,7 @@ import (
 	"net/url"
 	"strings"
 
+	"github.com/ikozinov/mcp-wasi/internal/abi"
 	"github.com/ikozinov/mcp-wasi/internal/bundle"
 )
 
@@ -36,11 +37,29 @@ func CheckCapabilities(manifest bundle.Manifest, mod ModulePolicy) error {
 	}
 
 	errs = append(errs, checkFSMounts(manifest.Capabilities.FS.Mounts, mod.FS.Mounts)...)
+	errs = append(errs, checkManifestToolScopes(manifest.Capabilities.Tools.Scopes)...)
 
 	if len(errs) > 0 {
 		return errors.New("capability diff check failed: " + strings.Join(errs, "; "))
 	}
 	return nil
+}
+
+func checkManifestToolScopes(scopes []string) []string {
+	var errs []string
+	seen := make(map[string]struct{}, len(scopes))
+	for _, s := range scopes {
+		if err := abi.ValidateScope(s); err != nil {
+			errs = append(errs, fmt.Sprintf("invalid manifest capabilities.tools.scopes entry %q: %v", s, err))
+			continue
+		}
+		if _, dup := seen[s]; dup {
+			errs = append(errs, fmt.Sprintf("duplicate manifest capabilities.tools.scopes entry %q", s))
+			continue
+		}
+		seen[s] = struct{}{}
+	}
+	return errs
 }
 
 func checkHTTPDomains(reqDomains, allowedDomains []string) []string {

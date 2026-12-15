@@ -54,7 +54,13 @@ type ArtifactCapabilities struct {
 	Config    ArtifactConfigCapability    `json:"config,omitzero"`
 	Secrets   ArtifactSecretsCapability   `json:"secrets,omitzero"`
 	FS        ArtifactFSCapability        `json:"fs,omitzero"`
+	Tools     ArtifactToolsCapability     `json:"tools,omitzero"`
 	Resources ArtifactResourcesCapability `json:"resources,omitzero"`
+}
+
+// ArtifactToolsCapability mirrors bundle.ToolsCapability.
+type ArtifactToolsCapability struct {
+	Scopes []string `json:"scopes,omitempty"`
 }
 
 // ArtifactHTTPCapability mirrors bundle.HTTPCapability.
@@ -127,6 +133,9 @@ func artifactConfigFromBundle(b *bundle.Bundle) ArtifactConfig {
 			},
 			FS: ArtifactFSCapability{
 				Mounts: mounts,
+			},
+			Tools: ArtifactToolsCapability{
+				Scopes: append([]string(nil), b.Manifest.Capabilities.Tools.Scopes...),
 			},
 			Resources: ArtifactResourcesCapability{
 				RecommendedMemoryMB: b.Manifest.Capabilities.Resources.RecommendedMemoryMB,

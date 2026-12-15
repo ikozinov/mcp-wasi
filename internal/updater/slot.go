@@ -12,6 +12,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"slices"
 	"sync"
 	"time"
 
@@ -27,11 +28,13 @@ import (
 
 // Revision represents one verified, initialized Wasm module instance.
 type Revision struct {
-	Module       *runtime.Module
-	Manifest     bundle.Manifest
-	BundleSHA256 string
-	Describe     abi.DescribeResponse
-	DescribeHash string
+	Module        *runtime.Module
+	Manifest      bundle.Manifest
+	BundleSHA256  string
+	RawDescribe   abi.DescribeResponse
+	Describe      abi.DescribeResponse
+	ToolDecisions map[string]policy.ToolDecision
+	DescribeHash  string
 
 	inFlight sync.WaitGroup
 }
@@ -284,7 +287,8 @@ func (s *ModuleSlot) loadRevision(ctx context.Context, bundleBytes []byte) (*Rev
 		}
 	}()
 
-	if _, err = mod.Init(ctx, abi.InitRequest{Config: initCfg}); err != nil {
+	grantedScopes := s.cfg.Policy.EffectiveTools.GrantedManifestScopes(b.Manifest.Capabilities.Tools.Scopes)
+	if _, err = mod.Init(ctx, abi.InitRequest{Config: initCfg, GrantedScopes: grantedScopes}); err != nil {
 		return nil, "mcp_init", err
 	}
 
@@ -292,21 +296,56 @@ func (s *ModuleSlot) loadRevision(ctx context.Context, bundleBytes []byte) (*Rev
 	if err != nil {
 		return nil, "mcp_describe", err
 	}
+	if err = policy.ValidateDescribeScopes(b.Manifest, desc); err != nil {
+		return nil, "validate_scopes", err
+	}
+
+	effectiveDesc, decisions, effectiveScopes := filterDescribeTools(desc, s.cfg.Policy.EffectiveTools)
+	if len(desc.Tools) > 0 && len(effectiveDesc.Tools) == 0 {
+		s.logger.WarnContext(ctx, "all module tools filtered out by tools policy",
+			"module", s.cfg.ModuleID,
+			"declared_tools", len(desc.Tools),
+		)
+	}
 
 	if s.cfg.ValidateTools != nil {
-		if err = s.cfg.ValidateTools(s.cfg.ModuleID, desc); err != nil {
+		if err = s.cfg.ValidateTools(s.cfg.ModuleID, effectiveDesc); err != nil {
 			return nil, "validate_tools", err
 		}
 	}
 
 	cleanupOnErr = false
 	return &Revision{
-		Module:       mod,
-		Manifest:     b.Manifest,
-		BundleSHA256: b.BundleSHA256,
-		Describe:     desc,
-		DescribeHash: hashDescribe(desc),
+		Module:        mod,
+		Manifest:      b.Manifest,
+		BundleSHA256:  b.BundleSHA256,
+		RawDescribe:   desc,
+		Describe:      effectiveDesc,
+		ToolDecisions: decisions,
+		DescribeHash:  hashDescribe(effectiveDesc, effectiveScopes),
 	}, "", nil
+}
+
+func filterDescribeTools(
+	desc abi.DescribeResponse,
+	eff policy.EffectiveToolsPolicy,
+) (abi.DescribeResponse, map[string]policy.ToolDecision, map[string][]string) {
+	effectiveDesc := abi.DescribeResponse{
+		Name:              desc.Name,
+		Version:           desc.Version,
+		ResourceTemplates: desc.ResourceTemplates,
+	}
+	decisions := make(map[string]policy.ToolDecision, len(desc.Tools))
+	effectiveScopes := make(map[string][]string, len(desc.Tools))
+	for _, tool := range desc.Tools {
+		dec := policy.EvaluateTool(tool, eff)
+		decisions[tool.Name] = dec
+		if dec.Allowed {
+			effectiveDesc.Tools = append(effectiveDesc.Tools, tool)
+			effectiveScopes[tool.Name] = dec.EffectiveScopes
+		}
+	}
+	return effectiveDesc, decisions, effectiveScopes
 }
 
 func (s *ModuleSlot) drainRevisionAsync(ctx context.Context, old *Revision) {
@@ -356,7 +395,7 @@ func (s *ModuleSlot) acquireActive() (*Revision, error) {
 	return s.active, nil
 }
 
-// CurrentDescribe returns the active revision's DescribeResponse without checking disk.
+// CurrentDescribe returns the active revision's filtered DescribeResponse without checking disk.
 func (s *ModuleSlot) CurrentDescribe() (abi.DescribeResponse, bool) {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
@@ -364,6 +403,23 @@ func (s *ModuleSlot) CurrentDescribe() (abi.DescribeResponse, bool) {
 		return abi.DescribeResponse{}, false
 	}
 	return s.active.Describe, true
+}
+
+// CurrentDescribeWithScopes returns the active revision's filtered DescribeResponse
+// alongside a map of allowed tool raw names to their resolved EffectiveScopes.
+func (s *ModuleSlot) CurrentDescribeWithScopes() (abi.DescribeResponse, map[string][]string, bool) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	if s.active == nil {
+		return abi.DescribeResponse{}, nil, false
+	}
+	scopes := make(map[string][]string, len(s.active.Describe.Tools))
+	for _, tool := range s.active.Describe.Tools {
+		if dec, ok := s.active.ToolDecisions[tool.Name]; ok && dec.Allowed {
+			scopes[tool.Name] = slices.Clone(dec.EffectiveScopes)
+		}
+	}
+	return s.active.Describe, scopes, true
 }
 
 // Describe ensures the latest valid bundle is loaded and returns its DescribeResponse.
@@ -379,7 +435,7 @@ func (s *ModuleSlot) Describe(ctx context.Context) (abi.DescribeResponse, error)
 	return rev.Describe, nil
 }
 
-// CallTool checks for updates, acquires the active revision, and invokes the tool.
+// CallTool checks for updates, enforces tool policy, injects granted scopes, and invokes the tool.
 func (s *ModuleSlot) CallTool(ctx context.Context, req abi.CallToolRequest) (abi.CallToolResponse, error) {
 	if err := s.EnsureLatest(ctx); err != nil {
 		return abi.CallToolResponse{}, err
@@ -389,6 +445,35 @@ func (s *ModuleSlot) CallTool(ctx context.Context, req abi.CallToolRequest) (abi
 		return abi.CallToolResponse{}, err
 	}
 	defer rev.inFlight.Done()
+
+	decision, known := rev.ToolDecisions[req.Name]
+	if !known {
+		msg := fmt.Sprintf("unknown tool %q", req.Name)
+		return abi.CallToolResponse{
+			Content: []abi.ContentBlock{{Type: "text", Text: msg}},
+			IsError: true,
+			Error:   msg,
+		}, nil
+	}
+	if !decision.Allowed {
+		s.logger.WarnContext(ctx, "tool_call denied by policy",
+			"module", s.cfg.ModuleID,
+			"tool", req.Name,
+			"reason", decision.Reason,
+			"denied_scope", decision.DeniedScope,
+		)
+		msg := fmt.Sprintf("tool %q denied by policy (%s)", req.Name, decision.Reason)
+		if decision.DeniedScope != "" {
+			msg = fmt.Sprintf("tool %q denied by policy (%s: %s)", req.Name, decision.Reason, decision.DeniedScope)
+		}
+		return abi.CallToolResponse{
+			Content: []abi.ContentBlock{{Type: "text", Text: msg}},
+			IsError: true,
+			Error:   msg,
+		}, nil
+	}
+
+	req.GrantedScopes = slices.Clone(decision.EffectiveScopes)
 	return rev.Module.CallTool(ctx, req)
 }
 
@@ -426,12 +511,23 @@ func (s *ModuleSlot) Close(ctx context.Context) error {
 	return closeErr
 }
 
-func hashDescribe(desc abi.DescribeResponse) string {
+func hashDescribe(desc abi.DescribeResponse, effectiveScopes map[string][]string) string {
+	type hashedTool struct {
+		Spec            abi.ToolSpec `json:"spec"`
+		EffectiveScopes []string     `json:"effective_scopes,omitempty"`
+	}
+	tools := make([]hashedTool, 0, len(desc.Tools))
+	for _, t := range desc.Tools {
+		tools = append(tools, hashedTool{
+			Spec:            t,
+			EffectiveScopes: effectiveScopes[t.Name],
+		})
+	}
 	payload := struct {
-		Tools             []abi.ToolSpec             `json:"tools"`
+		Tools             []hashedTool               `json:"tools"`
 		ResourceTemplates []abi.ResourceTemplateSpec `json:"resource_templates"`
 	}{
-		Tools:             desc.Tools,
+		Tools:             tools,
 		ResourceTemplates: desc.ResourceTemplates,
 	}
 	raw, _ := json.Marshal(payload)

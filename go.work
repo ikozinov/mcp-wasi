@@ -8,5 +8,6 @@ use (
 	./examples/jira-mcp
 	./examples/mw-dry-run
 	./examples/mw-sqlguard
+	./examples/slack-publisher-mcp
 	./examples/snowflake-mcp
 )

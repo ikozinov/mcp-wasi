@@ -65,7 +65,7 @@ jobs:
         uses: arduino/setup-task@v2
 
       - name: Build host binary and all WASI modules
-        run: task build-host build-hello build-confl build-jira build-snowflake build-gitlab
+        run: task build-host build-hello build-confl build-jira build-snowflake build-gitlab build-slack
 
       - name: Write CI signing private key
         env:
@@ -100,6 +100,7 @@ jobs:
             "jira-mcp|jira-mcp.wasm|examples/jira-mcp|jira|Jira MCP server with attachment resources (WASI)"
             "snowflake-mcp|snowflake-mcp.wasm|examples/snowflake-mcp|snowflake|Snowflake SQL REST API v2 read-only MCP server (WASI)"
             "gitlab-mcp|gitlab-mcp.wasm|examples/gitlab-mcp|gitlab|GitLab read-only MCP server with self-hosted support (WASI)"
+            "slack-publisher-mcp|slack-publisher-mcp.wasm|examples/slack-publisher-mcp|slack|Minimalist Slack channel message publisher MCP server (WASI)"
           )
 
           for entry in "${BUNDLES[@]}"; do

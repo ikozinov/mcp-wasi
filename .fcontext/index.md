@@ -3,7 +3,7 @@ type: Index
 title: "mcp-wasi Knowledge Graph Index"
 status: active
 created_at: 2026-12-14
-updated_at: 2026-12-15
+updated_at: 2026-12-16
 tags: [index, okf, mcp-wasi]
 ---
 
@@ -67,3 +67,6 @@ tags: [index, okf, mcp-wasi]
   - [TASK-025](./_requirements/docs/TASK-025.md) `[P1]` — Диалекты PostgreSQL и Snowflake (`bytebase/omni`), точки входа `.mcpwm`, корпуса, консистентность и фаззинг
   - [TASK-026](./_requirements/docs/TASK-026.md) `[P1]` — Диалект MongoDB (`internal/dialect/mongo` и `cmd/mw-sqlguard-mongo`, RunCommand + `pipeline`/`filter`)
   - [TASK-027](./_requirements/docs/TASK-027.md) `[P1]` — Миграция `examples/snowflake-mcp`, интеграция в `policy.yaml` / `Taskfile.yml`, E2E-тесты и Quality Gate
+- **[REQ-010](./_requirements/docs/REQ-010.md)** `[P1]` — Минималистичный модуль `examples/slack-publisher-mcp` (`chat.postMessage`, Zero-Exposure Bearer Auth, allowlist каналов и авторазбиение по границе слов)
+  - [TASK-031](./_requirements/docs/TASK-031.md) `[P1]` — Реализация `examples/slack-publisher-mcp` (манифест, Zero-Deps stdlib поверх `wasmhttp`, allowlist каналов, чанкинг, `429` retry и unit-тесты)
+  - [TASK-032](./_requirements/docs/TASK-032.md) `[P1]` — Интеграция в `policy`, `Taskfile.yml`, CI (GHCR), `README.md` и E2E-тесты с Fake Slack Web API

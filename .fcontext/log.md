@@ -3,11 +3,18 @@ type: Log
 title: "mcp-wasi Architecture & Specification Changelog"
 status: active
 created_at: 2026-12-14
-updated_at: 2026-12-15
+updated_at: 2026-12-16
 tags: [changelog, decisions, history]
 ---
 
 # Changelog — `mcp-wasi`
+
+## 2026-12-16 (Доработка #13) — Спецификация минималистичного модуля `examples/slack-publisher-mcp` (`REQ-010`: `TASK-031`..`TASK-032`)
+
+- По результатам дизайн-интервью (`/grill-me`) подготовлены спецификация [REQ-010](./_requirements/docs/REQ-010.md) и декомпозиция `TASK-031`..`TASK-032` для минималистичного Wasm/WASI MCP-модуля публикации сообщений в каналы Slack (`dist/slack-publisher-mcp.mcpw`, `tool_prefix: "slack_"`):
+  - **Zero-Exposure Auth & URL в `policy.yaml`:** стандартный `auth_profile: slack` (`type: "bearer"`, `expose_to_guest: false`) хостового HTTP Bridge и `capabilities.http.domain_from_config: ["SLACK_API_URL"]` с дефолтом `https://slack.com/api` на уровне `policy.yaml` (без изменений в ядре хоста).
+  - **Контракт и каналы:** один write-инструмент `post_message` (`messages:write`, теги `["messaging", "messaging:slack"]`) строго с `text` (required) и `channel` (optional, без `thread_ts`); опциональный CSV-allowlist `SLACK_ALLOWED_CHANNELS` (при пустом значении ограничение остаётся на правах Slack-бота) и опциональный `SLACK_DEFAULT_CHANNEL` (fail-closed проверка вхождения в allowlist в `mcp_init`, если заданы оба).
+  - **Чанкинг и клиент:** чистый Go stdlib (`net/http` поверх `wasmhttp` + `encoding/json`, 0 сторонних зависимостей); авторазбиение сообщений длиннее `SLACK_MAX_TEXT_LEN` (дефолт `4000`, `100..40000`, лимит `10` чанков) UTF-8-безопасно по границе строки/слова с отправкой чанков `2..N` в тред к первому сообщению (`thread_ts = first.ts`) и явным отчётом о частичной доставке; ограниченный retry строго на `HTTP 429` (до 2 повторов по `Retry-After` с порогом `15s` через `WithNanosleep`, без повторов на `5xx`/бизнес-ошибках).
 
 ## 2026-12-15 (Доработка #12) — Спецификация диалектных мидлварей `mw-sqlguard` (`ADR-008`, `REQ-008`: `TASK-024`..`TASK-027`)
 

@@ -73,6 +73,12 @@ tasks:
       - mkdir -p {{.DIST_DIR}}
       - GOOS=wasip1 GOARCH=wasm go build -buildmode=c-shared -ldflags="-s -w" -o {{.DIST_DIR}}/gitlab-mcp.wasm ./examples/gitlab-mcp
 
+  build-slack:
+    desc: Build examples/slack-publisher-mcp WASI module
+    cmds:
+      - mkdir -p {{.DIST_DIR}}
+      - GOOS=wasip1 GOARCH=wasm go build -buildmode=c-shared -ldflags="-s -w" -o {{.DIST_DIR}}/slack-publisher-mcp.wasm ./examples/slack-publisher-mcp
+
   build-mw-dry-run:
     desc: Build examples/mw-dry-run WASI middleware module
     cmds:
@@ -107,6 +113,7 @@ tasks:
       - build-jira
       - build-snowflake
       - build-gitlab
+      - build-slack
       - build-mw-dry-run
       - build-mw-sqlguard-snowflake
       - build-mw-sqlguard-pg
@@ -117,6 +124,7 @@ tasks:
       - '{{.HOST_BIN}} pack --kind tool --wasm {{.DIST_DIR}}/jira-mcp.wasm --manifest ./examples/jira-mcp/manifest.yaml --key {{.KEYS_DIR}}/local-dev.key --key-id local-dev --out {{.DIST_DIR}}/jira-mcp.mcpw'
       - '{{.HOST_BIN}} pack --kind tool --wasm {{.DIST_DIR}}/snowflake-mcp.wasm --manifest ./examples/snowflake-mcp/manifest.yaml --key {{.KEYS_DIR}}/local-dev.key --key-id local-dev --out {{.DIST_DIR}}/snowflake-mcp.mcpw'
       - '{{.HOST_BIN}} pack --kind tool --wasm {{.DIST_DIR}}/gitlab-mcp.wasm --manifest ./examples/gitlab-mcp/manifest.yaml --key {{.KEYS_DIR}}/local-dev.key --key-id local-dev --out {{.DIST_DIR}}/gitlab-mcp.mcpw'
+      - '{{.HOST_BIN}} pack --kind tool --wasm {{.DIST_DIR}}/slack-publisher-mcp.wasm --manifest ./examples/slack-publisher-mcp/manifest.yaml --key {{.KEYS_DIR}}/local-dev.key --key-id local-dev --out {{.DIST_DIR}}/slack-publisher-mcp.mcpw'
       - '{{.HOST_BIN}} pack --kind middleware --wasm {{.DIST_DIR}}/mw-dry-run.wasm --manifest ./examples/mw-dry-run/manifest.yaml --config ./examples/mw-dry-run/config.json --key {{.KEYS_DIR}}/local-dev.key --key-id local-dev --out {{.DIST_DIR}}/mw-dry-run.mcpwm'
       - '{{.HOST_BIN}} pack --kind middleware --wasm {{.DIST_DIR}}/mw-sqlguard-snowflake.wasm --manifest ./examples/mw-sqlguard/cmd/mw-sqlguard-snowflake/manifest.yaml --config ./examples/mw-sqlguard/cmd/mw-sqlguard-snowflake/config.json --key {{.KEYS_DIR}}/local-dev.key --key-id local-dev --out {{.DIST_DIR}}/mw-sqlguard-snowflake.mcpwm'
       - '{{.HOST_BIN}} pack --kind middleware --wasm {{.DIST_DIR}}/mw-sqlguard-pg.wasm --manifest ./examples/mw-sqlguard/cmd/mw-sqlguard-pg/manifest.yaml --config ./examples/mw-sqlguard/cmd/mw-sqlguard-pg/config.json --key {{.KEYS_DIR}}/local-dev.key --key-id local-dev --out {{.DIST_DIR}}/mw-sqlguard-pg.mcpwm'
@@ -137,6 +145,7 @@ tasks:
       - '{{.HOST_BIN}} verify --bundle {{.DIST_DIR}}/jira-mcp.mcpw --policy {{.POLICY_FILE}} --module jira'
       - '{{.HOST_BIN}} verify --bundle {{.DIST_DIR}}/snowflake-mcp.mcpw --policy {{.POLICY_FILE}} --module snowflake'
       - '{{.HOST_BIN}} verify --bundle {{.DIST_DIR}}/gitlab-mcp.mcpw --policy {{.POLICY_FILE}} --module gitlab'
+      - '{{.HOST_BIN}} verify --bundle {{.DIST_DIR}}/slack-publisher-mcp.mcpw --policy {{.POLICY_FILE}} --module slack'
       - '{{.HOST_BIN}} verify --bundle {{.DIST_DIR}}/mw-dry-run.mcpwm --policy {{.POLICY_FILE}} --probe'
       - '{{.HOST_BIN}} verify --bundle {{.DIST_DIR}}/mw-sqlguard-snowflake.mcpwm --policy {{.POLICY_FILE}} --probe'
       - '{{.HOST_BIN}} verify --bundle {{.DIST_DIR}}/mw-sqlguard-pg.mcpwm --policy {{.POLICY_FILE}} --probe'
@@ -157,7 +166,7 @@ tasks:
     cmds:
       - GOOS=wasip1 GOARCH=wasm {{.BIN_DIR}}/golangci-lint run --config .golangci-wasm.yml ./sdk/guest/... ./sdk/middleware/...
       - |
-        for mod in examples/hello examples/confl-mcp examples/jira-mcp examples/snowflake-mcp examples/gitlab-mcp examples/mw-dry-run examples/mw-sqlguard; do
+        for mod in examples/hello examples/confl-mcp examples/jira-mcp examples/snowflake-mcp examples/gitlab-mcp examples/slack-publisher-mcp examples/mw-dry-run examples/mw-sqlguard; do
           (cd "$mod" && GOOS=wasip1 GOARCH=wasm {{.BIN_DIR}}/golangci-lint run --config {{.ROOT_DIR}}/.golangci-wasm.yml ./...) || exit 1
         done
       - |
@@ -177,7 +186,7 @@ tasks:
     cmds:
       - '{{.BIN_DIR}}/govulncheck ./...'
       - |
-        for mod in examples/hello examples/confl-mcp examples/jira-mcp examples/snowflake-mcp examples/gitlab-mcp examples/mw-dry-run examples/mw-sqlguard; do
+        for mod in examples/hello examples/confl-mcp examples/jira-mcp examples/snowflake-mcp examples/gitlab-mcp examples/slack-publisher-mcp examples/mw-dry-run examples/mw-sqlguard; do
           {{.BIN_DIR}}/govulncheck -C "$mod" ./... || exit 1
         done
 
@@ -198,12 +207,13 @@ tasks:
       - build-jira
       - build-snowflake
       - build-gitlab
+      - build-slack
       - build-mw-dry-run
       - build-mw-sqlguard-snowflake
       - build-mw-sqlguard-pg
       - build-mw-sqlguard-mongo
     cmds:
-      - go test -race ./... ./examples/hello/... ./examples/confl-mcp/... ./examples/jira-mcp/... ./examples/snowflake-mcp/... ./examples/gitlab-mcp/... ./examples/mw-dry-run/... ./examples/mw-sqlguard/...
+      - go test -race ./... ./examples/hello/... ./examples/confl-mcp/... ./examples/jira-mcp/... ./examples/snowflake-mcp/... ./examples/gitlab-mcp/... ./examples/slack-publisher-mcp/... ./examples/mw-dry-run/... ./examples/mw-sqlguard/...
 
   check:
     desc: Full quality gate (lint + test -race)
@@ -246,6 +256,13 @@ tasks:
     cmds:
       - '{{.HOST_BIN}} run --policy {{.POLICY_FILE}} --module gitlab'
 
+  run-slack:
+    desc: Run slack-publisher-mcp as single-module stdio MCP server
+    deps:
+      - pack-all
+    cmds:
+      - '{{.HOST_BIN}} run --policy {{.POLICY_FILE}} --module slack'
+
   push-all:
     desc: Push all signed .mcpw bundles to OCI_NAMESPACE (default ghcr.io/ikozinov/mcp-wasi)
     vars:
@@ -260,6 +277,7 @@ tasks:
       - '{{.HOST_BIN}} push --bundle {{.DIST_DIR}}/jira-mcp.mcpw --ref oci://{{.OCI_NAMESPACE}}/jira-mcp:{{.OCI_TAG}} --policy {{.POLICY_FILE}} --module jira --source {{.OCI_SOURCE}}'
       - '{{.HOST_BIN}} push --bundle {{.DIST_DIR}}/snowflake-mcp.mcpw --ref oci://{{.OCI_NAMESPACE}}/snowflake-mcp:{{.OCI_TAG}} --policy {{.POLICY_FILE}} --module snowflake --source {{.OCI_SOURCE}}'
       - '{{.HOST_BIN}} push --bundle {{.DIST_DIR}}/gitlab-mcp.mcpw --ref oci://{{.OCI_NAMESPACE}}/gitlab-mcp:{{.OCI_TAG}} --policy {{.POLICY_FILE}} --module gitlab --source {{.OCI_SOURCE}}'
+      - '{{.HOST_BIN}} push --bundle {{.DIST_DIR}}/slack-publisher-mcp.mcpw --ref oci://{{.OCI_NAMESPACE}}/slack-publisher-mcp:{{.OCI_TAG}} --policy {{.POLICY_FILE}} --module slack --source {{.OCI_SOURCE}}'
       - '{{.HOST_BIN}} push --bundle {{.DIST_DIR}}/mw-sqlguard-snowflake.mcpwm --ref oci://{{.OCI_NAMESPACE}}/mw-sqlguard-snowflake:{{.OCI_TAG}} --policy {{.POLICY_FILE}} --source {{.OCI_SOURCE}}'
       - '{{.HOST_BIN}} push --bundle {{.DIST_DIR}}/mw-sqlguard-pg.mcpwm --ref oci://{{.OCI_NAMESPACE}}/mw-sqlguard-pg:{{.OCI_TAG}} --policy {{.POLICY_FILE}} --source {{.OCI_SOURCE}}'
       - '{{.HOST_BIN}} push --bundle {{.DIST_DIR}}/mw-sqlguard-mongo.mcpwm --ref oci://{{.OCI_NAMESPACE}}/mw-sqlguard-mongo:{{.OCI_TAG}} --policy {{.POLICY_FILE}} --source {{.OCI_SOURCE}}'

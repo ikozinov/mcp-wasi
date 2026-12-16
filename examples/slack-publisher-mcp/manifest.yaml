@@ -1,0 +1,28 @@
+schema_version: "1"
+kind: "tool"
+name: "slack-publisher-mcp"
+version: "1.0.0"
+abi_version: 1
+wasm_sha256: ""
+built_at: ""
+
+capabilities:
+  http:
+    domain_from_config:
+      - "SLACK_API_URL"
+    auth_profiles:
+      - "slack"
+  config:
+    required:
+      - "SLACK_API_URL"
+    optional:
+      - "SLACK_DEFAULT_CHANNEL"
+      - "SLACK_ALLOWED_CHANNELS"
+      - "SLACK_MAX_TEXT_LEN"
+  secrets:
+    expose_to_guest: []
+  tools:
+    scopes:
+      - "messages:write"
+  resources:
+    recommended_memory_mb: 64

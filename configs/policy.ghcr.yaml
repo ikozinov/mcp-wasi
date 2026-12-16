@@ -196,6 +196,73 @@ modules:
       call_timeout: "60s"
       max_http_response_mb: 32
 
+  slack:
+    bundle: "../dist/slack-publisher-mcp.mcpw"
+    # Disabled by default in the example gateway config because it requires SLACK_BOT_TOKEN
+    # and explicitly enables a write scope (messages:write).
+    enabled: false
+    tool_prefix: "slack_"
+    tags:
+      - "messaging"
+      - "messaging:slack"
+    # defaults.tools.mode is "ro", which blocks messages:write.
+    # Grant messages:write explicitly (CLI --read-only still monotonically overrides and blocks it).
+    tools:
+      allowed_scopes:
+        - "messages:write"
+
+    config:
+      SLACK_API_URL:
+        from_provider: "SLACK_API_URL"
+        value: "https://slack.com/api"
+      SLACK_DEFAULT_CHANNEL:
+        from_provider: "SLACK_DEFAULT_CHANNEL"
+        optional: true
+      SLACK_ALLOWED_CHANNELS:
+        from_provider: "SLACK_ALLOWED_CHANNELS"
+        optional: true
+      SLACK_MAX_TEXT_LEN:
+        from_provider: "SLACK_MAX_TEXT_LEN"
+        value: "4000"
+        optional: true
+
+    secrets:
+      slack_bot_token:
+        from_provider: "SLACK_BOT_TOKEN"
+        expose_to_guest: false
+
+    http:
+      allowed_domains:
+        - "slack.com"
+      auth_profiles:
+        slack:
+          type: "bearer"
+          token_secret: "slack_bot_token"
+          allowed_domains:
+            - "slack.com"
+
+    limits:
+      max_memory_mb: 64
+      call_timeout: "45s"
+      max_http_response_mb: 4
+
+  # External Zero-Network QuickJS sandbox module (https://github.com/ikozinov/quickjs-mcpw):
+  # Pull with: mcp-wasi pull --ref oci://ghcr.io/ikozinov/quickjs-mcpw:1.0.0 --out ../dist/quickjs-mcp.mcpw --policy ./configs/policy.ghcr.yaml --module quickjs
+  # quickjs:
+  #   bundle: "../dist/quickjs-mcp.mcpw"
+  #   enabled: true
+  #   tool_prefix: "quickjs_"
+  #   config:
+  #     QJS_MEMORY_LIMIT_MB:
+  #       value: "64"
+  #       optional: true
+  #     QJS_TIMEOUT_MS:
+  #       value: "15000"
+  #       optional: true
+  #   limits:
+  #     max_memory_mb: 128
+  #     call_timeout: "30s"
+
 # Middleware Subsystem configuration (context, middlewares, pipeline)
 # context:
 #   defaults:

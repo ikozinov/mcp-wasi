@@ -29,11 +29,13 @@ task check
 
 ## Connecting to Local AI Clients (Cursor / Claude Desktop / Antigravity)
 
-Copy [configs/policy.example.yaml](./configs/policy.example.yaml) to `configs/policy.yaml`, set your domain (`company.atlassian.net` / `org-account.snowflakecomputing.com` / `gitlab.com` or self-hosted `gitlab.company.com`), create `~/Downloads/mcp-uploads` (if using `confl-mcp` file uploads), and export credentials in your environment (`CONFLUENCE_URL`, `CONFLUENCE_USERNAME`, `CONFLUENCE_API_TOKEN`, `JIRA_HOST`, `JIRA_EMAIL`, `JIRA_API_TOKEN`, `SNOWFLAKE_ACCOUNT`, `SNOWFLAKE_WAREHOUSE`, `SNOWFLAKE_PAT`, `GITLAB_PERSONAL_ACCESS_TOKEN`, and optionally `GITLAB_API_URL`).
+Copy [configs/policy.example.yaml](./configs/policy.example.yaml) to `configs/policy.yaml`, set your domain (`company.atlassian.net` / `org-account.snowflakecomputing.com` / `gitlab.com` or self-hosted `gitlab.company.com`), create `~/Downloads/mcp-uploads` (if using `confl-mcp` file uploads), and export credentials in your environment (`CONFLUENCE_URL`, `CONFLUENCE_USERNAME`, `CONFLUENCE_API_TOKEN`, `JIRA_HOST`, `JIRA_EMAIL`, `JIRA_API_TOKEN`, `SNOWFLAKE_ACCOUNT`, `SNOWFLAKE_WAREHOUSE`, `SNOWFLAKE_PAT`, `GITLAB_PERSONAL_ACCESS_TOKEN`, `GITLAB_API_URL`, `SLACK_BOT_TOKEN`, and optionally `SLACK_DEFAULT_CHANNEL`, `SLACK_ALLOWED_CHANNELS`, `SLACK_API_URL`, `SLACK_MAX_TEXT_LEN`).
 
 For Snowflake, create a **Programmatic Access Token (PAT)** in Snowsight (with a least-privilege `ROLE_RESTRICTION` for defense-in-depth alongside the `mw-sqlguard-snowflake` AST middleware). By default `snowflake` runs in `tools.mode: "ro"` with `mw-sqlguard-snowflake.mcpwm` (`failure_policy: "fail_closed"`, `on_write: "allow_if_scope"`, `write_scopes: ["query:write"]`) attached via `tags: ["sql:snowflake"]`; `snowflake-mcp` also verifies host `PreCallMiddlewares` attestation (`req.HasFailClosedPreCallMiddleware("mw-sqlguard-snowflake")`) and fails closed even on `SELECT 1` if launched in `ro` without an active fail-closed `mw-sqlguard-snowflake` middleware. Set `modules.snowflake.tools.mode: "rw"` (or `allowed_scopes: ["*:read", "query:write"]`) in `policy.yaml` to allow single-statement write queries.
 
 For self-hosted GitLab, replace `"gitlab.com"` with your instance host (e.g. `"gitlab.company.com"`) in `http.allowed_domains` and `auth_profiles.gitlab.allowed_domains` in `configs/policy.yaml`, and set `GITLAB_API_URL=https://gitlab.company.com` — no rebuild or re-signing of `dist/gitlab-mcp.mcpw` is needed (via `capabilities.http.domain_from_config`). To use `Authorization: Bearer` instead of `PRIVATE-TOKEN`, change `auth_profiles.gitlab.type` to `"bearer"` and remove `header_name`.
+
+For Slack (`slack-publisher-mcp`), create a Slack App with the minimal `chat:write` Bot Token Scope and invite the bot to target channels. The `slack` module is `enabled: false` by default in `configs/policy.example.yaml` and grants `tools.allowed_scopes: ["messages:write"]` explicitly over `defaults.tools.mode: "ro"` (CLI `--read-only` still monotonically disables `slack_post_message`). Set `SLACK_BOT_TOKEN` (`xoxb-...`), optional `SLACK_DEFAULT_CHANNEL` / `SLACK_ALLOWED_CHANNELS` / `SLACK_MAX_TEXT_LEN` (default `4000`), and optionally override `SLACK_API_URL` (with matching `http.allowed_domains` / `auth_profiles.slack.allowed_domains`) for corporate Slack proxies without rebuilding `dist/slack-publisher-mcp.mcpw`.
 
 ### Mode 1: Single-Module Stdio (`mcp-wasi run`)
 
@@ -75,6 +77,17 @@ For self-hosted GitLab, replace `"gitlab.com"` with your instance host (e.g. `"g
       "env": {
         "GITLAB_PERSONAL_ACCESS_TOKEN": "glpat-your-token",
         "GITLAB_API_URL": "https://gitlab.com"
+      }
+    },
+    "slack": {
+      "command": "/abs/path/to/mcp-wasi/bin/mcp-wasi",
+      "args": ["run", "--policy", "/abs/path/to/mcp-wasi/configs/policy.yaml", "--module", "slack"],
+      "env": {
+        "SLACK_BOT_TOKEN": "xoxb-your-bot-token",
+        "SLACK_DEFAULT_CHANNEL": "#alerts",
+        "SLACK_ALLOWED_CHANNELS": "#alerts,#deployments",
+        "SLACK_API_URL": "https://slack.com/api",
+        "SLACK_MAX_TEXT_LEN": "4000"
       }
     }
   }
@@ -128,6 +141,18 @@ modules:
 - **Adaptive guarded tools (`OptionalScopes`):** tools like `snowflake-mcp`'s `execute_query` declare `Scopes: ["query:read"]` and `OptionalScopes: ["query:write"]`. The host passes `granted_scopes` into `mcp_init` / `mcp_call_tool` and computes `mcp.ToolAnnotation` (`readOnlyHint`, `destructiveHint`) with strict host-side clamping.
 - **Module author conventions:** use `read`/`<resource>:read`, `write`/`<resource>:write`, `delete`/`<resource>:delete`, or `admin`/`<resource>:<action>` in lowercase `snake_case` (regex `^[a-z][a-z0-9_-]*(:[a-z][a-z0-9_-]*)?$`, max 128 bytes).
 
+### External QuickJS Sandbox Module (`quickjs-mcpw`)
+
+The Zero-Network QuickJS sandbox module (`quickjs-ng` + `wasi-sdk` + `yyjson`) lives in a standalone repository: [ikozinov/quickjs-mcpw](https://github.com/ikozinov/quickjs-mcpw). It is signed with the shared `ci-release` key (`configs/ci-release.pub`) and can be pulled directly from GHCR:
+
+```bash
+bin/mcp-wasi pull \
+  --ref oci://ghcr.io/ikozinov/quickjs-mcpw:1.0.0 \
+  --out ./dist/quickjs-mcp.mcpw \
+  --policy ./configs/policy.ghcr.yaml \
+  --module quickjs
+```
+
 ### Middleware Subsystem (`.mcpwm` + Go Built-ins, Onion Pipeline, `Warm Instance Pool`)
 
 `mcp-wasi` supports an ordered **Onion Pipeline** of cross-cutting interceptors (`filter_tools`, `pre_call`, `post_call`) implemented either as **built-in Go middlewares** (`builtin: kill_switch`) or isolated, Ed25519-signed **Wasm middlewares (`.mcpwm`)** built on `sdk/middleware`:
@@ -166,6 +191,8 @@ CI publishes signed bundles for all reference modules on every push to `main`:
 - `oci://ghcr.io/ikozinov/mcp-wasi/jira-mcp:1.0.0` (and `:latest`)
 - `oci://ghcr.io/ikozinov/mcp-wasi/snowflake-mcp:1.0.0` (and `:latest`)
 - `oci://ghcr.io/ikozinov/mcp-wasi/gitlab-mcp:1.0.0` (and `:latest`)
+- `oci://ghcr.io/ikozinov/mcp-wasi/slack-publisher-mcp:1.0.0` (and `:latest`)
+- `oci://ghcr.io/ikozinov/quickjs-mcpw:1.0.0` (and `:latest`, from [ikozinov/quickjs-mcpw](https://github.com/ikozinov/quickjs-mcpw))
 
 ### Authentication & Corporate TLS
 

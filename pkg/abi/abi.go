@@ -71,6 +71,7 @@ type ToolSpec struct {
 	Scopes         []string         `json:"scopes,omitempty"`
 	OptionalScopes []string         `json:"optional_scopes,omitempty"`
 	Tags           []string         `json:"tags,omitempty"`
+	Keywords       []string         `json:"keywords,omitempty"`
 	Annotations    *ToolAnnotations `json:"annotations,omitempty"`
 }
 

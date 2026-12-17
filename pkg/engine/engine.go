@@ -57,6 +57,7 @@ type ToolDescriptor struct {
 	InputSchema     json.RawMessage
 	EffectiveScopes []string
 	Tags            []string
+	Keywords        []string
 	Annotations     *abi.ToolAnnotations
 	IsHostTool      bool
 }
@@ -832,6 +833,7 @@ func cloneToolDescriptors(in []ToolDescriptor) []ToolDescriptor {
 		td.InputSchema = slices.Clone(td.InputSchema)
 		td.EffectiveScopes = slices.Clone(td.EffectiveScopes)
 		td.Tags = slices.Clone(td.Tags)
+		td.Keywords = slices.Clone(td.Keywords)
 		td.Annotations = cloneAnnotations(td.Annotations)
 		out[i] = td
 	}

@@ -1254,3 +1254,94 @@ func TestDiffCapabilitiesStructured(t *testing.T) {
 		}
 	})
 }
+
+func TestDiscoveryPolicyParsingCloneAndValidation(t *testing.T) {
+	t.Parallel()
+	dir := t.TempDir()
+	_, pubPath, err := bundle.GenerateKeyPair(dir, "k1")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	t.Run("defaults when discovery section is omitted", func(t *testing.T) {
+		raw := fmt.Sprintf(`version: "1"
+trusted_keys:
+  k1:
+    algorithm: ed25519
+    public_key_file: %q
+`, pubPath)
+		pol, pErr := policy.ParseBytes([]byte(raw), dir, policy.LoadOptions{})
+		if pErr != nil {
+			t.Fatalf("ParseBytes: %v", pErr)
+		}
+		if pol.Discovery.Enabled || pol.Discovery.DefaultLimit != 5 || pol.Discovery.MaxLimit != 20 {
+			t.Fatalf("unexpected discovery defaults: %+v", pol.Discovery)
+		}
+	})
+
+	t.Run("parses discovery, module keywords, tool_keywords, and isolates via Clone", func(t *testing.T) {
+		raw := fmt.Sprintf(`version: "1"
+trusted_keys:
+  k1:
+    algorithm: ed25519
+    public_key_file: %q
+discovery:
+  enabled: true
+  pinned_tools:
+    - "quickjs_*"
+    - "hello_hello_world"
+  default_limit: 7
+  max_limit: 30
+modules:
+  gitlab:
+    bundle: "gitlab.mcpw"
+    tags: ["git"]
+    keywords: ["мердж", "репозиторий"]
+    tool_keywords:
+      get_merge_request_diffs: ["diff", "дифф"]
+`, pubPath)
+		pol, pErr := policy.ParseBytes([]byte(raw), dir, policy.LoadOptions{})
+		if pErr != nil {
+			t.Fatalf("ParseBytes: %v", pErr)
+		}
+		if !pol.Discovery.Enabled || pol.Discovery.DefaultLimit != 7 || pol.Discovery.MaxLimit != 30 {
+			t.Fatalf("unexpected discovery config: %+v", pol.Discovery)
+		}
+		if !policy.MatchPinnedTool(pol.Discovery.PinnedTools, "quickjs_eval") || !policy.MatchPinnedTool(pol.Discovery.PinnedTools, "hello_hello_world") {
+			t.Fatal("expected MatchPinnedTool to match configured globs")
+		}
+		if policy.MatchPinnedTool(pol.Discovery.PinnedTools, "gitlab_get_issue") {
+			t.Fatal("unexpected MatchPinnedTool match for gitlab_get_issue")
+		}
+
+		cloned := pol.Clone()
+		cloned.Discovery.PinnedTools[0] = "mutated"
+		cloned.Modules["gitlab"].Keywords[0] = "mutated"
+		cloned.Modules["gitlab"].ToolKeywords["get_merge_request_diffs"][0] = "mutated"
+
+		if pol.Discovery.PinnedTools[0] != "quickjs_*" || pol.Modules["gitlab"].Keywords[0] != "мердж" || pol.Modules["gitlab"].ToolKeywords["get_merge_request_diffs"][0] != "diff" {
+			t.Fatal("Clone did not deeply isolate Discovery or Keywords")
+		}
+	})
+
+	t.Run("rejects invalid discovery limits and pinned_tools globs", func(t *testing.T) {
+		cases := []struct {
+			name string
+			disc string
+		}{
+			{"empty pinned_tools", "discovery:\n  enabled: true\n  pinned_tools: [\"\"]\n"},
+			{"bad glob", "discovery:\n  enabled: true\n  pinned_tools: [\"[bad\"]\n"},
+			{"negative default_limit", "discovery:\n  default_limit: -1\n"},
+			{"default_limit > max_limit", "discovery:\n  default_limit: 25\n  max_limit: 20\n"},
+			{"max_limit > 100", "discovery:\n  max_limit: 101\n"},
+		}
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				raw := fmt.Sprintf("version: \"1\"\ntrusted_keys:\n  k1:\n    algorithm: ed25519\n    public_key_file: %q\n%s", pubPath, tc.disc)
+				if _, pErr := policy.ParseBytes([]byte(raw), dir, policy.LoadOptions{}); pErr == nil {
+					t.Fatalf("expected validation error for %s", tc.name)
+				}
+			})
+		}
+	})
+}

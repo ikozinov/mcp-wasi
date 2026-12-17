@@ -31,6 +31,7 @@ type Policy struct {
 	TrustedKeys map[string]TrustedKeySpec      `yaml:"trusted_keys"`
 	Providers   []ProviderSpec                 `yaml:"providers"`
 	Context     ContextPolicy                  `yaml:"context,omitempty"`
+	Discovery   DiscoveryPolicy                `yaml:"discovery,omitempty"`
 	Defaults    Defaults                       `yaml:"defaults"`
 	Modules     map[string]ModulePolicy        `yaml:"modules"`
 	Middlewares map[string]MiddlewareDefPolicy `yaml:"middlewares,omitempty"`
@@ -67,16 +68,18 @@ type Defaults struct {
 
 // ModulePolicy defines the security sandbox and bindings for a single module slot.
 type ModulePolicy struct {
-	Bundle     string                `yaml:"bundle"`
-	Enabled    *bool                 `yaml:"enabled"`
-	ToolPrefix *string               `yaml:"tool_prefix"`
-	Tags       []string              `yaml:"tags,omitempty"`
-	Config     map[string]ConfigSpec `yaml:"config"`
-	Secrets    map[string]SecretSpec `yaml:"secrets"`
-	HTTP       HTTPPolicy            `yaml:"http"`
-	FS         FSPolicy              `yaml:"fs"`
-	Tools      ToolsPolicy           `yaml:"tools"`
-	Limits     ModuleLimits          `yaml:"limits"`
+	Bundle       string                `yaml:"bundle"`
+	Enabled      *bool                 `yaml:"enabled"`
+	ToolPrefix   *string               `yaml:"tool_prefix"`
+	Tags         []string              `yaml:"tags,omitempty"`
+	Keywords     []string              `yaml:"keywords,omitempty"`
+	ToolKeywords map[string][]string   `yaml:"tool_keywords,omitempty"`
+	Config       map[string]ConfigSpec `yaml:"config"`
+	Secrets      map[string]SecretSpec `yaml:"secrets"`
+	HTTP         HTTPPolicy            `yaml:"http"`
+	FS           FSPolicy              `yaml:"fs"`
+	Tools        ToolsPolicy           `yaml:"tools"`
+	Limits       ModuleLimits          `yaml:"limits"`
 
 	EffectiveLimits EffectiveLimits      `yaml:"-"`
 	EffectiveTools  EffectiveToolsPolicy `yaml:"-"`
@@ -227,6 +230,9 @@ func parseWithOptions(data []byte, baseDir string, opts LoadOptions) (*Policy, e
 	p.ResolvedKeys = keys
 
 	if err := resolveContextPolicy(&p.Context); err != nil {
+		return nil, err
+	}
+	if err := resolveDiscoveryPolicy(&p.Discovery); err != nil {
 		return nil, err
 	}
 	if err := resolveDefaults(&p.Defaults); err != nil {

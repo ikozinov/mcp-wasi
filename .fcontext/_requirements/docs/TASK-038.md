@@ -2,7 +2,7 @@
 id: TASK-038
 type: Task
 title: "Tool Discovery (1/3): ToolSpec.Keywords, Policy discovery/keywords Schema & Zero-Dep Lexical/BM25 Search Engine"
-status: todo
+status: done
 priority: P1
 parent_id: REQ-012
 author: ivk

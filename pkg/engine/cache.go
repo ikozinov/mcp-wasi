@@ -60,6 +60,7 @@ func cloneDescribeResponse(in abi.DescribeResponse) abi.DescribeResponse {
 			t.Scopes = slices.Clone(t.Scopes)
 			t.OptionalScopes = slices.Clone(t.OptionalScopes)
 			t.Tags = slices.Clone(t.Tags)
+			t.Keywords = slices.Clone(t.Keywords)
 			t.Annotations = cloneAnnotations(t.Annotations)
 			out.Tools[i] = t
 		}

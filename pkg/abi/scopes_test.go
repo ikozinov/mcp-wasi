@@ -101,7 +101,7 @@ func TestABIJSONOmitemptyBackwardCompat(t *testing.T) {
 		t.Fatalf("Marshal ToolSpec: %v", err)
 	}
 	s := string(raw)
-	for _, unexpected := range []string{"scopes", "optional_scopes", "annotations"} {
+	for _, unexpected := range []string{"scopes", "optional_scopes", "keywords", "annotations"} {
 		if strings.Contains(s, unexpected) {
 			t.Errorf("expected omitempty for %q, got JSON: %s", unexpected, s)
 		}
@@ -113,6 +113,7 @@ func TestABIJSONOmitemptyBackwardCompat(t *testing.T) {
 		InputSchema:    json.RawMessage(`{"type":"object"}`),
 		Scopes:         []string{"query:read"},
 		OptionalScopes: []string{"query:write"},
+		Keywords:       []string{"sql", "запрос"},
 		Annotations: &ToolAnnotations{
 			Title:           "Execute Query",
 			DestructiveHint: new(true),
@@ -128,6 +129,7 @@ func TestABIJSONOmitemptyBackwardCompat(t *testing.T) {
 	}
 	if len(decoded.Scopes) != 1 || decoded.Scopes[0] != "query:read" ||
 		len(decoded.OptionalScopes) != 1 || decoded.OptionalScopes[0] != "query:write" ||
+		len(decoded.Keywords) != 2 || decoded.Keywords[1] != "запрос" ||
 		decoded.Annotations == nil || decoded.Annotations.DestructiveHint == nil || !*decoded.Annotations.DestructiveHint {
 		t.Fatalf("round-trip mismatch: %+v", decoded)
 	}

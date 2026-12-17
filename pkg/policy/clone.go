@@ -16,6 +16,7 @@ func (p *Policy) Clone() *Policy {
 		TrustedKeys: maps.Clone(p.TrustedKeys),
 		Providers:   slices.Clone(p.Providers),
 		Context:     cloneContextPolicy(p.Context),
+		Discovery:   cloneDiscoveryPolicy(p.Discovery),
 		Defaults:    cloneDefaults(p.Defaults),
 		Pipeline:    make([]PipelineStepPolicy, len(p.Pipeline)),
 	}
@@ -48,6 +49,11 @@ func cloneContextPolicy(c ContextPolicy) ContextPolicy {
 	return c
 }
 
+func cloneDiscoveryPolicy(d DiscoveryPolicy) DiscoveryPolicy {
+	d.PinnedTools = slices.Clone(d.PinnedTools)
+	return d
+}
+
 func cloneDefaults(d Defaults) Defaults {
 	d.Tools = cloneToolsPolicy(d.Tools)
 	d.EffectiveTools = cloneEffectiveToolsPolicy(d.EffectiveTools)
@@ -59,6 +65,14 @@ func cloneModulePolicy(m ModulePolicy) ModulePolicy {
 	m.Enabled = clonePtr(m.Enabled)
 	m.ToolPrefix = clonePtr(m.ToolPrefix)
 	m.Tags = slices.Clone(m.Tags)
+	m.Keywords = slices.Clone(m.Keywords)
+	if m.ToolKeywords != nil {
+		tk := make(map[string][]string, len(m.ToolKeywords))
+		for k, v := range m.ToolKeywords {
+			tk[k] = slices.Clone(v)
+		}
+		m.ToolKeywords = tk
+	}
 	m.Config = maps.Clone(m.Config)
 	m.Secrets = maps.Clone(m.Secrets)
 	m.HTTP = cloneHTTPPolicy(m.HTTP)

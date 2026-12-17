@@ -9,6 +9,13 @@ tags: [changelog, decisions, history]
 
 # Changelog — `mcp-wasi`
 
+## 2026-12-17 (Доработка #15) — Спецификация отложенного каталога и лексического поиска (`ADR-011`, `REQ-012`: `TASK-038`..`TASK-040`)
+
+- По результатам дизайн-интервью (`/grill-me`) подготовлены [ADR-011](./_topics/adr-011-tool-discovery-and-search.md), спецификация [REQ-012](./_requirements/docs/REQ-012.md) и декомпозиция `TASK-038`..`TASK-040` для публикации больших каталогов инструментов без переполнения контекста LLM:
+  - **Чистый режим `proxy` (`search_tools` + `call_tool`):** упрощённая конфигурация `discovery.enabled` (дефолт `false`) + `discovery.pinned_tools` (glob-паттерны exposed-имён), нулевая мутация массива `tools[]` между ходами (100% стабильность Prompt Cache), фиксированные зарезервированные имена `search_tools` и `call_tool` (fail-closed проверка коллизий) и динамическая 1-строчная сводка доступных сессии скрытых модулей в `description` `search_tools`.
+  - **Zero-Embedding лексический поиск и `Keywords`:** обратно совместимое поле `abi.ToolSpec.Keywords` + `modules.<id>.keywords` / `tool_keywords` в `policy.yaml` (обогащение сторонних `.mcpw` синонимами без пересборки Wasm), pure-Go stdlib токенайзер (латиница + кириллица + `camelCase`/`snake_case`), взвешенный BM25 + exact/glob/prefix скоринг по `Name`/`RawName`/`ModuleID`/`Keywords`/`Tags`/`Title`/`Description`/`InputSchema`, фильтры `module`/`tags`, выдача полной `input_schema` сразу из `search_tools` (дефолт `limit=5`, макс `20`) по всем доступным тулам (с флагом `pinned`).
+  - **Безопасность и `mcphost`:** поиск и сводка работают строго поверх авторизованного каталога (`REQ-006` + `REQ-007 filter_tools`), `call_tool` блокирует рекурсию и делегирует в полный `Engine.CallTool` (сохраняя `mw-sqlguard`, `kill_switch`, `AuditSink` и Async HITL `PendingApproval`/`ApprovalGrant`), а `internal/mcphost` регистрирует мета-тулы и запускает `filterTools` при `HasDiscovery()`.
+
 ## 2026-12-17 (Доработка #14) — Спецификация встраиваемого Go Runtime SDK (`ADR-010`, `REQ-011`: `TASK-033`..`TASK-037`)
 
 - По результатам дизайн-интервью (`/grill-me`) для встраивания рантайма и модели безопасности `mcp-wasi` в сторонние Go-приложения и агентные раннеры подготовлены [ADR-010](./_topics/adr-010-embeddable-runtime-sdk.md), спецификация [REQ-011](./_requirements/docs/REQ-011.md) и декомпозиция `TASK-033`..`TASK-037`:

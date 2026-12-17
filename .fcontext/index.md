@@ -29,6 +29,7 @@ tags: [index, okf, mcp-wasi]
 - [ADR-007: Подсистема мидлварей (`.mcpwm` + Go Built-ins, Onion Pipeline, `Warm Instance Pool`, Zero I/O и `Namespaced State Store`)](./_topics/adr-007-middleware-subsystem.md)
 - [ADR-008: Диалектные SQL/MongoDB мидлвари `mw-sqlguard` на базе `bytebase/omni`](./_topics/adr-008-mw-sqlguard.md)
 - [ADR-010: Встраиваемый Go Runtime SDK (`pkg/engine`), ленивые `.mcpw`, нативные Go-тулы и Async HITL](./_topics/adr-010-embeddable-runtime-sdk.md)
+- [ADR-011: Отложенный каталог инструментов и лексический поиск (`search_tools` + `call_tool`, Zero-Embedding BM25 и Prompt-Cache Stability)](./_topics/adr-011-tool-discovery-and-search.md)
 - [Анализ эталонных серверов `mcp-servers-go` и план портирования `confl-mcp` / `jira-mcp`](./_topics/reference-mcp-servers-analysis.md)
 
 ## Спецификации и задачи (`_requirements/`)
@@ -77,3 +78,7 @@ tags: [index, okf, mcp-wasi]
   - [TASK-035](./_requirements/docs/TASK-035.md) `[P1]` — M1 (3/3): Рефакторинг `internal/mcphost` поверх `pkg/engine`, `.go-arch-lint.yml` / `depguard` и E2E
   - [TASK-036](./_requirements/docs/TASK-036.md) `[P1]` — M2 (1/2): Рестарт-устойчивый Async HITL (`PendingApproval`, `ApprovalGrant` с `ArgsSHA256`, `DryRun`)
   - [TASK-037](./_requirements/docs/TASK-037.md) `[P1]` — M2 (2/2): Структурированный `policy.DiffCapabilities` и динамический Hot-Register / Hot-Swap бандлов в `pkg/engine`
+- **[REQ-012](./_requirements/docs/REQ-012.md)** `[P1]` — Отложенный каталог инструментов и лексический поиск (`search_tools` + `call_tool` в режиме `proxy`, `ToolSpec.Keywords`, Zero-Embedding BM25)
+  - [TASK-038](./_requirements/docs/TASK-038.md) `[P1]` — `ToolSpec.Keywords`, схема `discovery:` / `keywords` в `policy.yaml` и Zero-Dep лексический поиск (`BM25`)
+  - [TASK-039](./_requirements/docs/TASK-039.md) `[P1]` — Интеграция `Engine.SearchTools`, мета-тулов `search_tools`/`call_tool`, защиты от коллизий и проекции в `internal/mcphost`
+  - [TASK-040](./_requirements/docs/TASK-040.md) `[P1]` — Security/Adversarial тесты, сквозные E2E (`tests/e2e/discovery_test.go`), примеры конфига и `README.md`

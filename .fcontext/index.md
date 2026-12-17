@@ -3,7 +3,7 @@ type: Index
 title: "mcp-wasi Knowledge Graph Index"
 status: active
 created_at: 2026-12-14
-updated_at: 2026-12-16
+updated_at: 2026-12-17
 tags: [index, okf, mcp-wasi]
 ---
 
@@ -28,6 +28,7 @@ tags: [index, okf, mcp-wasi]
 - [ADR-006: Модель доступа к тулам (`Tool Scopes`, режимы `ro`/`rw`/`full`, адаптивные Guards и MCP `ToolAnnotations`)](./_topics/adr-006-tool-scopes-and-access-control.md)
 - [ADR-007: Подсистема мидлварей (`.mcpwm` + Go Built-ins, Onion Pipeline, `Warm Instance Pool`, Zero I/O и `Namespaced State Store`)](./_topics/adr-007-middleware-subsystem.md)
 - [ADR-008: Диалектные SQL/MongoDB мидлвари `mw-sqlguard` на базе `bytebase/omni`](./_topics/adr-008-mw-sqlguard.md)
+- [ADR-010: Встраиваемый Go Runtime SDK (`pkg/engine`), ленивые `.mcpw`, нативные Go-тулы и Async HITL](./_topics/adr-010-embeddable-runtime-sdk.md)
 - [Анализ эталонных серверов `mcp-servers-go` и план портирования `confl-mcp` / `jira-mcp`](./_topics/reference-mcp-servers-analysis.md)
 
 ## Спецификации и задачи (`_requirements/`)
@@ -70,3 +71,9 @@ tags: [index, okf, mcp-wasi]
 - **[REQ-010](./_requirements/docs/REQ-010.md)** `[P1]` — Минималистичный модуль `examples/slack-publisher-mcp` (`chat.postMessage`, Zero-Exposure Bearer Auth, allowlist каналов и авторазбиение по границе слов)
   - [TASK-031](./_requirements/docs/TASK-031.md) `[P1]` — Реализация `examples/slack-publisher-mcp` (манифест, Zero-Deps stdlib поверх `wasmhttp`, allowlist каналов, чанкинг, `429` retry и unit-тесты)
   - [TASK-032](./_requirements/docs/TASK-032.md) `[P1]` — Интеграция в `policy`, `Taskfile.yml`, CI (GHCR), `README.md` и E2E-тесты с Fake Slack Web API
+- **[REQ-011](./_requirements/docs/REQ-011.md)** `[P1]` — Встраиваемый Go Runtime SDK (`pkg/engine` + `pkg/*`, общий `CompilationCache`, ленивый `.mcpw` + `idle_timeout`, `HostModule`, рестарт-устойчивый Async HITL и `DiffCapabilities`)
+  - [TASK-033](./_requirements/docs/TASK-033.md) `[P1]` — M1 (1/3): Публичные контракты (`pkg/abi`, `pkg/bundle`, `pkg/policy`, `pkg/provider`, `pkg/middleware`)
+  - [TASK-034](./_requirements/docs/TASK-034.md) `[P1]` — M1 (2/3): Транспорт-независимый `pkg/engine`, общий `CompilationCache`, ленивый `.mcpw` + `idle_timeout` и `HostModule`
+  - [TASK-035](./_requirements/docs/TASK-035.md) `[P1]` — M1 (3/3): Рефакторинг `internal/mcphost` поверх `pkg/engine`, `.go-arch-lint.yml` / `depguard` и E2E
+  - [TASK-036](./_requirements/docs/TASK-036.md) `[P1]` — M2 (1/2): Рестарт-устойчивый Async HITL (`PendingApproval`, `ApprovalGrant` с `ArgsSHA256`, `DryRun`)
+  - [TASK-037](./_requirements/docs/TASK-037.md) `[P1]` — M2 (2/2): Структурированный `policy.DiffCapabilities` и динамический Hot-Register / Hot-Swap бандлов в `pkg/engine`

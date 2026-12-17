@@ -3,11 +3,17 @@ type: Log
 title: "mcp-wasi Architecture & Specification Changelog"
 status: active
 created_at: 2026-12-14
-updated_at: 2026-12-16
+updated_at: 2026-12-17
 tags: [changelog, decisions, history]
 ---
 
 # Changelog — `mcp-wasi`
+
+## 2026-12-17 (Доработка #14) — Спецификация встраиваемого Go Runtime SDK (`ADR-010`, `REQ-011`: `TASK-033`..`TASK-037`)
+
+- По результатам дизайн-интервью (`/grill-me`) для встраивания рантайма и модели безопасности `mcp-wasi` в сторонние Go-приложения и агентные раннеры подготовлены [ADR-010](./_topics/adr-010-embeddable-runtime-sdk.md), спецификация [REQ-011](./_requirements/docs/REQ-011.md) и декомпозиция `TASK-033`..`TASK-037`:
+  - **Milestone 1 (`TASK-033`..`TASK-035`) — Core Embeddable SDK:** выделение чистых публичных пакетов `pkg/abi`, `pkg/bundle`, `pkg/policy` (`ParseBytes`, `Clone`, `BindPathVars` для `${WORK_DIR}`, `init_mode`/`idle_timeout` для `.mcpw`), `pkg/provider` (`MapProvider`), `pkg/middleware` и главного транспорт-независимого фасада `pkg/engine` (строго без `mark3labs/mcp-go` и `oras-go`, подкрепляется `.go-arch-lint.yml` и `depguard`); общий `engine.CompilationCache` + `DescribeCache` для лёгких per-workspace `Engine`, ленивая инициализация `.mcpw` с вытеснением по `idle_timeout`, интерфейс `HostModule` для прогона нативных Go-тулов через единые `Tool Scopes` и `Onion Pipeline`, а также рефакторинг `internal/mcphost` в тонкий транспортный адаптер поверх `pkg/engine`.
+  - **Milestone 2 (`TASK-036`..`TASK-037`) — Async HITL & Dynamic Hot-Install:** рестарт-устойчивая пауза `ApprovalModeDefer` -> `PendingApproval` и возобновление через `ApprovalGrant` с проверкой `Tool`, `ArgsSHA256`, `StepFingerprint`, запретом обхода шагов `1..k-1`/`k+1..N` и поддержкой режима `DryRun`; структурированный `policy.DiffCapabilities` и потокобезопасные `InspectBundleBytes` / `RegisterModule` / `HotSwapModuleBytes` / `RemoveModule` в `pkg/engine`.
 
 ## 2026-12-16 (Доработка #13) — Спецификация минималистичного модуля `examples/slack-publisher-mcp` (`REQ-010`: `TASK-031`..`TASK-032`)
 

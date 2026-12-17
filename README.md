@@ -233,3 +233,39 @@ bin/mcp-wasi pull \
   --policy ./configs/policy.ghcr.yaml \
   --module gitlab
 ```
+
+
+## Embedding as a Go Library (`pkg/engine`)
+
+You can embed `mcp-wasi` directly in-process inside any Go application using the transport-agnostic `pkg/engine` SDK (zero dependency on `mark3labs/mcp-go` or `oras-go`):
+
+```go
+cache := engine.NewCompilationCache()
+defer cache.Close(ctx)
+
+basePol, err := policy.ParseBytes(policyYAML, baseDir, policy.LoadOptions{
+    SkipMountHostCheck: true,
+})
+// Clone & bind per-workspace /work directory safely:
+wsPol, err := basePol.BindPathVars(map[string]string{"WORK_DIR": sessionWorkDir})
+
+eng, err := engine.New(ctx, engine.Config{
+    Mode:             engine.ModeGateway,
+    Policy:           wsPol,
+    CompilationCache: cache,
+    ExtraProviders: []provider.Provider{
+        provider.NewMapProvider("host-secrets", map[string]string{"API_TOKEN": token}),
+    },
+    HostModules: []engine.HostModuleBinding{
+        {Module: myNativeGoTools, Tools: policy.ToolsPolicy{Mode: policy.ToolsModeRO}},
+    },
+})
+defer eng.Close(ctx)
+
+tools := eng.ListTools(ctx, sessionID, abi.MWCallMeta{TenantID: "acme"})
+res := eng.CallTool(ctx, engine.CallRequest{
+    SessionID: sessionID,
+    Tool:      "hello_hello_world",
+    Arguments: json.RawMessage(`{"name":"Agent"}`),
+})
+```

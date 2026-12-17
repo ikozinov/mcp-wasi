@@ -7,23 +7,18 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
-	"maps"
 	"net"
 	"net/http"
-	"slices"
 	"sync"
 	"time"
 
 	"github.com/mark3labs/mcp-go/mcp"
 	"github.com/mark3labs/mcp-go/server"
 
-	"github.com/ikozinov/mcp-wasi/internal/dlp"
-	"github.com/ikozinov/mcp-wasi/internal/middleware"
-	"github.com/ikozinov/mcp-wasi/internal/updater"
 	"github.com/ikozinov/mcp-wasi/pkg/abi"
+	"github.com/ikozinov/mcp-wasi/pkg/engine"
 	pkgmw "github.com/ikozinov/mcp-wasi/pkg/middleware"
 	"github.com/ikozinov/mcp-wasi/pkg/policy"
-	"github.com/ikozinov/mcp-wasi/pkg/provider"
 )
 
 // Mode selects single-module execution (run) or multi-module aggregation (serve).
@@ -47,60 +42,34 @@ type Config struct {
 	Logger              *slog.Logger
 }
 
-type managedSlot struct {
-	id         string
-	toolPrefix string
-	slot       *updater.ModuleSlot
-}
-
-type exposedToolMeta struct {
-	moduleID        string
-	rawName         string
-	spec            abi.ToolSpec
-	effectiveScopes []string
-	tags            []string
-}
-
-// Host bridges verified WASI ModuleSlots to an MCPServer (stdio or Streamable HTTP).
+// Host is a thin MCP JSON-RPC transport adapter (stdio & Streamable HTTP) over *engine.Engine.
 type Host struct {
-	mode      Mode
-	policy    *policy.Policy
+	eng       *engine.Engine
 	logger    *slog.Logger
 	mcpServer *server.MCPServer
-	mwEngine  *middleware.Engine
 
-	slots       []managedSlot
-	mu          sync.RWMutex
-	prefixes    map[string]string
-	descs       map[string]abi.DescribeResponse
-	toolScopes  map[string]map[string][]string
-	exposedMeta map[string]exposedToolMeta
-	syncMu      sync.Mutex
-	closing     bool
+	syncMu  sync.Mutex
+	mu      sync.Mutex
+	closing bool
 }
 
-// NewHost initializes module slots from Policy (fail-closed) and builds the MCPServer.
+// NewHost initializes the underlying Engine (fail-closed) and builds the MCPServer.
 func NewHost(ctx context.Context, cfg Config) (*Host, error) {
-	if cfg.Policy == nil {
-		return nil, errors.New("policy is required")
-	}
 	logger := cfg.Logger
 	if logger == nil {
 		logger = slog.New(slog.DiscardHandler)
 	}
 
-	chain, err := provider.BuildFromPolicy(cfg.Policy.Providers, logger)
-	if err != nil {
-		return nil, fmt.Errorf("build provider chain: %w", err)
+	engMode := engine.ModeGateway
+	if cfg.Mode == ModeSingle {
+		engMode = engine.ModeSingle
 	}
 
-	moduleIDs, err := selectModules(cfg)
-	if err != nil {
-		return nil, err
-	}
-
-	mwEngine, err := middleware.NewEngine(ctx, middleware.EngineConfig{
+	eng, err := engine.New(ctx, engine.Config{
+		Mode:                engMode,
 		Policy:              cfg.Policy,
+		SingleModuleID:      cfg.SingleModuleID,
+		HTTPTransport:       cfg.HTTPTransport,
 		ApprovalHandler:     cfg.ApprovalHandler,
 		AuditSink:           cfg.AuditSink,
 		ResponseCache:       cfg.ResponseCache,
@@ -108,39 +77,30 @@ func NewHost(ctx context.Context, cfg Config) (*Host, error) {
 		Logger:              logger,
 	})
 	if err != nil {
-		return nil, fmt.Errorf("init middleware engine: %w", err)
+		return nil, err
 	}
 
 	h := &Host{
-		mode:        cfg.Mode,
-		policy:      cfg.Policy,
-		logger:      logger,
-		mwEngine:    mwEngine,
-		prefixes:    make(map[string]string, len(moduleIDs)),
-		descs:       make(map[string]abi.DescribeResponse, len(moduleIDs)),
-		toolScopes:  make(map[string]map[string][]string, len(moduleIDs)),
-		exposedMeta: make(map[string]exposedToolMeta),
-	}
-	for _, id := range moduleIDs {
-		h.prefixes[id] = effectivePrefix(cfg.Mode, id, cfg.Policy.Modules[id].ToolPrefix)
+		eng:    eng,
+		logger: logger,
 	}
 
 	hooks := &server.Hooks{}
 	hooks.AddBeforeListTools(func(hookCtx context.Context, _ any, _ *mcp.ListToolsRequest) {
-		h.ensureAllLatest(hookCtx)
+		h.eng.EnsureAllLatest(hookCtx)
 	})
 	hooks.AddBeforeCallTool(func(hookCtx context.Context, _ any, _ *mcp.CallToolRequest) {
-		h.ensureAllLatest(hookCtx)
+		h.eng.EnsureAllLatest(hookCtx)
 	})
 	hooks.AddBeforeListResourceTemplates(func(hookCtx context.Context, _ any, _ *mcp.ListResourceTemplatesRequest) {
-		h.ensureAllLatest(hookCtx)
+		h.eng.EnsureAllLatest(hookCtx)
 	})
 	hooks.AddBeforeReadResource(func(hookCtx context.Context, _ any, _ *mcp.ReadResourceRequest) {
-		h.ensureAllLatest(hookCtx)
+		h.eng.EnsureAllLatest(hookCtx)
 	})
 	hooks.AddOnUnregisterSession(func(_ context.Context, session server.ClientSession) {
 		if session != nil {
-			h.mwEngine.CleanupSession(session.SessionID())
+			h.eng.CleanupSession(session.SessionID())
 		}
 	})
 
@@ -153,307 +113,110 @@ func NewHost(ctx context.Context, cfg Config) (*Host, error) {
 		server.WithResourceCapabilities(false, false),
 	)
 
-	cleanupOnErr := true
-	defer func() {
-		if cleanupOnErr {
-			_ = h.Close(context.WithoutCancel(ctx))
-		}
-	}()
-
-	for _, id := range moduleIDs {
-		modPol := cfg.Policy.Modules[id]
-		prefix := h.prefixes[id]
-		scrubber := dlp.NewScrubber()
-		resolver := provider.NewScopedResolver(id, modPol, chain, scrubber.RegisterSecret)
-
-		slot := updater.NewModuleSlot(updater.SlotConfig{
-			ModuleID:      id,
-			BundlePath:    modPol.Bundle,
-			Policy:        modPol,
-			TrustedKeys:   cfg.Policy.ResolvedKeys,
-			Resolver:      resolver,
-			Scrubber:      scrubber,
-			HTTPTransport: cfg.HTTPTransport,
-			ValidateTools: h.validateNoCollisions,
-			OnToolsChanged: func(changedID string, newDesc abi.DescribeResponse) {
-				h.onSlotToolsChanged(changedID, newDesc)
-			},
-			Logger: logger,
-		})
-
-		if loadErr := slot.LoadInitial(ctx); loadErr != nil {
-			return nil, loadErr
-		}
-		desc, scopes, _ := slot.CurrentDescribeWithScopes()
-		h.mu.Lock()
-		h.descs[id] = desc
-		h.toolScopes[id] = scopes
-		h.mu.Unlock()
-
-		h.slots = append(h.slots, managedSlot{
-			id:         id,
-			toolPrefix: prefix,
-			slot:       slot,
-		})
-	}
-
-	h.syncServerRegistry()
-	cleanupOnErr = false
+	baseCtx := context.WithoutCancel(ctx)
+	h.eng.OnCatalogChanged(func() {
+		h.syncServerRegistry(baseCtx)
+	})
+	h.syncServerRegistry(ctx)
 	return h, nil
 }
 
-func selectModules(cfg Config) ([]string, error) {
-	if cfg.Mode == ModeSingle {
-		if cfg.SingleModuleID == "" {
-			return nil, errors.New("--module is required in run mode")
-		}
-		if _, ok := cfg.Policy.Modules[cfg.SingleModuleID]; !ok {
-			return nil, fmt.Errorf("module %q not found in policy.yaml", cfg.SingleModuleID)
-		}
-		return []string{cfg.SingleModuleID}, nil
-	}
-
-	var ids []string
-	for id, mod := range cfg.Policy.Modules {
-		if mod.IsEnabled() {
-			ids = append(ids, id)
-		}
-	}
-	if len(ids) == 0 {
-		return nil, errors.New("no enabled modules found in policy.yaml")
-	}
-	slices.Sort(ids)
-	return ids, nil
-}
-
-func effectivePrefix(mode Mode, moduleID string, override *string) string {
-	if override != nil {
-		return *override
-	}
-	if mode == ModeGateway {
-		return moduleID + "_"
-	}
-	return ""
-}
-
-func (h *Host) validateNoCollisions(updatingID string, candidate abi.DescribeResponse) error {
-	h.mu.RLock()
-	snapshot := make(map[string]abi.DescribeResponse, len(h.descs)+1)
-	maps.Copy(snapshot, h.descs)
-	h.mu.RUnlock()
-	snapshot[updatingID] = candidate
-
-	seenTools := make(map[string]string)
-	seenURIs := make(map[string]string)
-
-	for _, ms := range h.slotsForValidation(updatingID) {
-		desc, ok := snapshot[ms.id]
-		if !ok {
-			continue
-		}
-		for _, tool := range desc.Tools {
-			exposed := ms.toolPrefix + tool.Name
-			if owner, dup := seenTools[exposed]; dup {
-				return fmt.Errorf("tool name collision %q between modules %q and %q", exposed, owner, ms.id)
-			}
-			seenTools[exposed] = ms.id
-		}
-		for _, rt := range desc.ResourceTemplates {
-			if owner, dup := seenURIs[rt.URITemplate]; dup {
-				return fmt.Errorf("resource template collision %q between modules %q and %q", rt.URITemplate, owner, ms.id)
-			}
-			seenURIs[rt.URITemplate] = ms.id
-		}
-	}
-	return nil
-}
-
-func (h *Host) slotsForValidation(updatingID string) []managedSlot {
-	h.mu.RLock()
-	defer h.mu.RUnlock()
-
-	out := make([]managedSlot, len(h.slots))
-	copy(out, h.slots)
-	for _, ms := range out {
-		if ms.id == updatingID {
-			return out
-		}
-	}
-	// Initial load case before updatingID is appended to h.slots.
-	out = append(out, managedSlot{
-		id:         updatingID,
-		toolPrefix: h.prefixes[updatingID],
-	})
-	return out
-}
-
-func (h *Host) ensureAllLatest(ctx context.Context) {
-	for _, ms := range h.slots {
-		if err := ms.slot.EnsureLatest(ctx); err != nil {
-			h.logger.WarnContext(ctx, "EnsureLatest error", "module", ms.id, "error", err.Error())
-		}
-	}
-	if h.mwEngine != nil && h.mwEngine.EnsureAllLatest(ctx) {
-		h.syncServerRegistry()
-	}
-}
-
-func (h *Host) onSlotToolsChanged(moduleID string, newDesc abi.DescribeResponse) {
-	var slot *updater.ModuleSlot
-	h.mu.RLock()
-	for _, ms := range h.slots {
-		if ms.id == moduleID {
-			slot = ms.slot
-			break
-		}
-	}
-	h.mu.RUnlock()
-
-	desc := newDesc
-	var scopes map[string][]string
-	if slot != nil {
-		if curDesc, curScopes, ok := slot.CurrentDescribeWithScopes(); ok {
-			desc = curDesc
-			scopes = curScopes
-		}
-	}
-
-	h.mu.Lock()
-	h.descs[moduleID] = desc
-	h.toolScopes[moduleID] = scopes
-	h.mu.Unlock()
-	h.syncServerRegistry()
-}
-
-func (h *Host) syncServerRegistry() {
+func (h *Host) syncServerRegistry(ctx context.Context) {
 	h.syncMu.Lock()
 	defer h.syncMu.Unlock()
 
-	h.mu.RLock()
-	descs := make(map[string]abi.DescribeResponse, len(h.descs))
-	maps.Copy(descs, h.descs)
-	toolScopes := make(map[string]map[string][]string, len(h.toolScopes))
-	maps.Copy(toolScopes, h.toolScopes)
-	slots := make([]managedSlot, len(h.slots))
-	copy(slots, h.slots)
-	h.mu.RUnlock()
-
-	var serverTools []server.ServerTool
-	var serverTemplates []server.ServerResourceTemplate
-	nextExposedMeta := make(map[string]exposedToolMeta)
-
-	for _, ms := range slots {
-		desc, ok := descs[ms.id]
-		if !ok {
-			continue
-		}
-		modScopes := toolScopes[ms.id]
-		modTags := h.policy.Modules[ms.id].Tags
-		for _, tool := range desc.Tools {
-			exposedName := ms.toolPrefix + tool.Name
-			rawName := tool.Name
-			slotRef := ms.slot
-			effScopes := modScopes[rawName]
-			combinedTags := combineTags(modTags, tool.Tags)
-
-			schema := tool.InputSchema
-			if len(schema) == 0 {
-				schema = json.RawMessage(`{"type":"object","properties":{}}`)
-			}
-			mcpTool := mcp.NewToolWithRawSchema(exposedName, tool.Description, schema)
-			mcpTool.Annotations = deriveMCPAnnotations(tool, effScopes)
-			nextExposedMeta[exposedName] = exposedToolMeta{
-				moduleID:        ms.id,
-				rawName:         rawName,
-				spec:            tool,
-				effectiveScopes: slices.Clone(effScopes),
-				tags:            combinedTags,
-			}
-			serverTools = append(serverTools, server.ServerTool{
-				Tool:    mcpTool,
-				Handler: h.makeToolHandler(slotRef, ms.id, exposedName, rawName),
-			})
-		}
-		for _, rt := range desc.ResourceTemplates {
-			slotRef := ms.slot
-			opts := []mcp.ResourceTemplateOption{}
-			if rt.Description != "" {
-				opts = append(opts, mcp.WithTemplateDescription(rt.Description))
-			}
-			if rt.MIMEType != "" {
-				opts = append(opts, mcp.WithTemplateMIMEType(rt.MIMEType))
-			}
-			tmpl := mcp.NewResourceTemplate(rt.URITemplate, rt.Name, opts...)
-			serverTemplates = append(serverTemplates, server.ServerResourceTemplate{
-				Template: tmpl,
-				Handler:  h.makeResourceHandler(slotRef),
-			})
-		}
+	baseTools := h.eng.BaseTools()
+	serverTools := make([]server.ServerTool, 0, len(baseTools))
+	for _, td := range baseTools {
+		serverTools = append(serverTools, server.ServerTool{
+			Tool:    toMCPTool(td),
+			Handler: h.makeToolHandler(td.Name),
+		})
 	}
 
-	h.mu.Lock()
-	h.exposedMeta = nextExposedMeta
-	h.mu.Unlock()
+	templates := h.eng.ListResourceTemplates(ctx)
+	serverTemplates := make([]server.ServerResourceTemplate, 0, len(templates))
+	resHandler := h.makeResourceHandler()
+	for _, rt := range templates {
+		var opts []mcp.ResourceTemplateOption
+		if rt.Description != "" {
+			opts = append(opts, mcp.WithTemplateDescription(rt.Description))
+		}
+		if rt.MIMEType != "" {
+			opts = append(opts, mcp.WithTemplateMIMEType(rt.MIMEType))
+		}
+		serverTemplates = append(serverTemplates, server.ServerResourceTemplate{
+			Template: mcp.NewResourceTemplate(rt.URITemplate, rt.Name, opts...),
+			Handler:  resHandler,
+		})
+	}
 
 	h.mcpServer.SetTools(serverTools...)
 	h.mcpServer.SetResourceTemplates(serverTemplates...)
 }
 
-func combineTags(modTags, toolTags []string) []string {
-	if len(modTags) == 0 && len(toolTags) == 0 {
-		return nil
+func toMCPTool(td engine.ToolDescriptor) mcp.Tool {
+	schema := td.InputSchema
+	if len(schema) == 0 {
+		schema = json.RawMessage(`{"type":"object","properties":{}}`)
 	}
-	seen := make(map[string]struct{}, len(modTags)+len(toolTags))
-	out := make([]string, 0, len(modTags)+len(toolTags))
-	for _, t := range modTags {
-		if _, ok := seen[t]; !ok && t != "" {
-			seen[t] = struct{}{}
-			out = append(out, t)
-		}
+	tool := mcp.NewToolWithRawSchema(td.Name, td.Description, schema)
+	tool.Annotations = toMCPAnnotations(td.Annotations)
+	return tool
+}
+
+func toMCPAnnotations(in *abi.ToolAnnotations) mcp.ToolAnnotation {
+	if in == nil {
+		return mcp.ToolAnnotation{}
 	}
-	for _, t := range toolTags {
-		if _, ok := seen[t]; !ok && t != "" {
-			seen[t] = struct{}{}
-			out = append(out, t)
-		}
+	ann := mcp.ToolAnnotation{Title: in.Title}
+	if in.ReadOnlyHint != nil {
+		ann.ReadOnlyHint = new(*in.ReadOnlyHint)
 	}
-	return out
+	if in.DestructiveHint != nil {
+		ann.DestructiveHint = new(*in.DestructiveHint)
+	}
+	if in.IdempotentHint != nil {
+		ann.IdempotentHint = new(*in.IdempotentHint)
+	}
+	if in.OpenWorldHint != nil {
+		ann.OpenWorldHint = new(*in.OpenWorldHint)
+	}
+	return ann
 }
 
 func (h *Host) filterTools(ctx context.Context, tools []mcp.Tool) []mcp.Tool {
-	if h.mwEngine == nil || !h.mwEngine.HasFilterTools() || len(tools) == 0 {
+	if !h.eng.HasFilterTools() || len(tools) == 0 {
 		return tools
 	}
 
-	h.mu.RLock()
-	metaSnap := make(map[string]exposedToolMeta, len(h.exposedMeta))
-	maps.Copy(metaSnap, h.exposedMeta)
-	h.mu.RUnlock()
+	baseByName := make(map[string]engine.ToolDescriptor)
+	for _, td := range h.eng.BaseTools() {
+		baseByName[td.Name] = td
+	}
 
 	toolByName := make(map[string]mcp.Tool, len(tools))
-	exposed := make([]abi.MWExposedTool, 0, len(tools))
+	descs := make([]engine.ToolDescriptor, 0, len(tools))
 	for _, t := range tools {
 		toolByName[t.Name] = t
-		em := metaSnap[t.Name]
-		schema := t.RawInputSchema
-		if len(schema) == 0 {
-			schema, _ = json.Marshal(t.InputSchema)
+		if td, ok := baseByName[t.Name]; ok {
+			descs = append(descs, td)
+		} else {
+			schema := t.RawInputSchema
+			if len(schema) == 0 {
+				schema, _ = json.Marshal(t.InputSchema)
+			}
+			descs = append(descs, engine.ToolDescriptor{
+				Name:        t.Name,
+				Description: t.Description,
+				InputSchema: schema,
+			})
 		}
-		exposed = append(exposed, abi.MWExposedTool{
-			Name:            t.Name,
-			ModuleID:        em.moduleID,
-			RawName:         em.rawName,
-			Description:     t.Description,
-			InputSchema:     schema,
-			EffectiveScopes: slices.Clone(em.effectiveScopes),
-			Tags:            slices.Clone(em.tags),
-			Annotations:     em.spec.Annotations,
-		})
 	}
 
 	sid := resolveSessionID(ctx)
 	callMeta := h.buildCallMeta(ctx, sid)
-	filtered := h.mwEngine.FilterTools(ctx, sid, callMeta, exposed)
+	filtered := h.eng.FilterTools(ctx, sid, callMeta, descs)
 
 	out := make([]mcp.Tool, 0, len(filtered))
 	for _, ft := range filtered {
@@ -461,107 +224,31 @@ func (h *Host) filterTools(ctx context.Context, tools []mcp.Tool) []mcp.Tool {
 		if !ok {
 			continue
 		}
-		em := metaSnap[ft.Name]
 		orig.Description = ft.Description
 		if len(ft.InputSchema) > 0 {
 			orig.RawInputSchema = ft.InputSchema
 			orig.InputSchema = mcp.ToolInputSchema{}
 		}
-		// Enforce REQ-006 safety clamping after middleware patches so a middleware
-		// can never weaken readOnlyHint/destructiveHint invariants.
-		clampedSpec := em.spec
-		clampedSpec.Annotations = mergeClampedAnnotations(em.spec.Annotations, ft.Annotations)
-		orig.Annotations = deriveMCPAnnotations(clampedSpec, em.effectiveScopes)
+		orig.Annotations = toMCPAnnotations(ft.Annotations)
 		out = append(out, orig)
 	}
 	return out
 }
 
-func mergeClampedAnnotations(orig, patched *abi.ToolAnnotations) *abi.ToolAnnotations {
-	if patched == nil {
-		return orig
-	}
-	merged := *patched
-	if orig != nil && orig.ReadOnlyHint != nil && !*orig.ReadOnlyHint {
-		merged.ReadOnlyHint = new(false)
-	}
-	if orig != nil && orig.DestructiveHint != nil && *orig.DestructiveHint {
-		merged.DestructiveHint = new(true)
-	}
-	return &merged
-}
-
-func deriveMCPAnnotations(tool abi.ToolSpec, effectiveScopes []string) mcp.ToolAnnotation {
-	allRead := len(effectiveScopes) > 0
-	anyDelete := false
-	for _, s := range effectiveScopes {
-		if !abi.IsReadScope(s) {
-			allRead = false
-		}
-		if abi.IsDeleteScope(s) {
-			anyDelete = true
-		}
-	}
-
-	readOnly := allRead
-	if tool.Annotations != nil && tool.Annotations.ReadOnlyHint != nil && !*tool.Annotations.ReadOnlyHint {
-		readOnly = false
-	}
-
-	destructive := false
-	switch {
-	case allRead:
-		destructive = false
-	case anyDelete:
-		destructive = true
-	case tool.Annotations != nil && tool.Annotations.DestructiveHint != nil:
-		destructive = *tool.Annotations.DestructiveHint
-	}
-
-	ann := mcp.ToolAnnotation{
-		ReadOnlyHint:    new(readOnly),
-		DestructiveHint: new(destructive),
-	}
-	if tool.Annotations != nil {
-		ann.Title = tool.Annotations.Title
-		if tool.Annotations.IdempotentHint != nil {
-			ann.IdempotentHint = new(*tool.Annotations.IdempotentHint)
-		}
-		if tool.Annotations.OpenWorldHint != nil {
-			ann.OpenWorldHint = new(*tool.Annotations.OpenWorldHint)
-		}
-	}
-	return ann
-}
-
-func (h *Host) makeToolHandler(slot *updater.ModuleSlot, moduleID, exposedName, rawToolName string) server.ToolHandlerFunc {
+func (h *Host) makeToolHandler(exposedName string) server.ToolHandlerFunc {
 	return func(ctx context.Context, req mcp.CallToolRequest) (*mcp.CallToolResult, error) {
 		argsJSON, err := json.Marshal(req.GetArguments())
 		if err != nil {
 			return mcp.NewToolResultError(fmt.Sprintf("marshal arguments: %v", err)), nil
 		}
 
-		h.mu.RLock()
-		em := h.exposedMeta[exposedName]
-		h.mu.RUnlock()
-
 		sid := resolveSessionID(ctx)
 		callMeta := h.buildCallMeta(ctx, sid)
-		res := h.mwEngine.ExecuteCall(ctx, middleware.CallRequest{
-			SessionID:       sid,
-			ModuleID:        moduleID,
-			Tool:            exposedName,
-			RawTool:         rawToolName,
-			EffectiveScopes: slices.Clone(em.effectiveScopes),
-			Tags:            slices.Clone(em.tags),
-			Args:            argsJSON,
-			Meta:            callMeta,
-		}, func(callCtx context.Context, finalArgs json.RawMessage) (abi.CallToolResponse, error) {
-			return slot.CallTool(callCtx, abi.CallToolRequest{
-				Name:               rawToolName,
-				Arguments:          finalArgs,
-				PreCallMiddlewares: middleware.PreCallMiddlewaresFromContext(callCtx),
-			})
+		res := h.eng.CallTool(ctx, engine.CallRequest{
+			SessionID: sid,
+			Tool:      exposedName,
+			Arguments: argsJSON,
+			Meta:      callMeta,
 		})
 
 		mcpRes := toMCPCallToolResult(res.Response)
@@ -597,9 +284,9 @@ func toMCPCallToolResult(resp abi.CallToolResponse) *mcp.CallToolResult {
 	}
 }
 
-func (h *Host) makeResourceHandler(slot *updater.ModuleSlot) server.ResourceTemplateHandlerFunc {
+func (h *Host) makeResourceHandler() server.ResourceTemplateHandlerFunc {
 	return func(ctx context.Context, req mcp.ReadResourceRequest) ([]mcp.ResourceContents, error) {
-		resp, err := slot.ReadResource(ctx, abi.ReadResourceRequest{URI: req.Params.URI})
+		resp, err := h.eng.ReadResource(ctx, req.Params.URI)
 		if err != nil {
 			return nil, err
 		}
@@ -706,7 +393,7 @@ func (h *Host) ServeListener(ctx context.Context, ln net.Listener, endpointPath 
 	}
 }
 
-// Close drains and closes all managed module slots.
+// Close drains and closes the underlying Engine.
 func (h *Host) Close(ctx context.Context) error {
 	h.mu.Lock()
 	if h.closing {
@@ -714,20 +401,7 @@ func (h *Host) Close(ctx context.Context) error {
 		return nil
 	}
 	h.closing = true
-	slots := make([]managedSlot, len(h.slots))
-	copy(slots, h.slots)
 	h.mu.Unlock()
 
-	var firstErr error
-	for _, ms := range slots {
-		if err := ms.slot.Close(ctx); err != nil && firstErr == nil {
-			firstErr = err
-		}
-	}
-	if h.mwEngine != nil {
-		if err := h.mwEngine.Close(ctx); err != nil && firstErr == nil {
-			firstErr = err
-		}
-	}
-	return firstErr
+	return h.eng.Close(ctx)
 }

@@ -95,14 +95,11 @@ deps:
   mcphost:
     mayDependOn:
       - mcphost
-      - middleware
-      - updater
+      - pkg_engine
+      - pkg_abi
       - pkg_bundle
       - pkg_policy
-      - pkg_provider
       - pkg_middleware
-      - dlp
-      - pkg_abi
       - testutil
     canUse:
       - mcp-go
@@ -218,8 +215,12 @@ deps:
       - pkg_abi
   e2e:
     mayDependOn:
+      - pkg_engine
+      - pkg_abi
       - pkg_bundle
       - pkg_policy
+      - pkg_provider
+      - pkg_middleware
       - testutil
     canUse:
       - mcp-go

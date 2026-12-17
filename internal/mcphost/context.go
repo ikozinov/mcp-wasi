@@ -35,7 +35,7 @@ func isStdioTransport(ctx context.Context) bool {
 }
 
 func (h *Host) httpContextFunc(ctx context.Context, r *http.Request) context.Context {
-	th := h.policy.Context.TrustedHeaders
+	th := h.eng.ContextPolicy().TrustedHeaders
 	if !th.Enabled || r == nil {
 		return ctx
 	}
@@ -69,7 +69,8 @@ func parseCommaList(raw string) []string {
 }
 
 func (h *Host) buildCallMeta(ctx context.Context, sessionID string) abi.MWCallMeta {
-	defs := h.policy.Context.Defaults
+	ctxPol := h.eng.ContextPolicy()
+	defs := ctxPol.Defaults
 	meta := abi.MWCallMeta{
 		SessionID: sessionID,
 		TenantID:  defs.TenantID,
@@ -77,7 +78,7 @@ func (h *Host) buildCallMeta(ctx context.Context, sessionID string) abi.MWCallMe
 		Roles:     slices.Clone(defs.Roles),
 		ModelTier: defs.ModelTier,
 	}
-	if h.policy.Context.TrustedHeaders.Enabled {
+	if ctxPol.TrustedHeaders.Enabled {
 		if ov, ok := ctx.Value(ctxKeyHTTPMeta).(httpMetaOverrides); ok {
 			applyHTTPOverrides(&meta, ov)
 		}

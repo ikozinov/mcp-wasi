@@ -2,7 +2,7 @@
 id: TASK-035
 type: Task
 title: "Embeddable SDK M1 (3/3): Thin internal/mcphost Adapter, Arch Lint / Depguard Enforcement & Embedded Integration E2E"
-status: todo
+status: done
 priority: P1
 parent_id: REQ-011
 author: ivk

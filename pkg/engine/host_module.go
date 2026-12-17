@@ -19,11 +19,12 @@ type HostModule interface {
 	CallTool(ctx context.Context, req abi.CallToolRequest) (abi.CallToolResponse, error)
 }
 
-// HostModuleBinding pairs a HostModule with its prefix, tags, and tool scope policy.
+// HostModuleBinding pairs a HostModule with its prefix, tags, keywords, and tool scope policy.
 type HostModuleBinding struct {
 	Module     HostModule
 	ToolPrefix *string
 	Tags       []string
+	Keywords   []string
 	Tools      policy.ToolsPolicy
 }
 
@@ -31,6 +32,7 @@ type managedHostModule struct {
 	id         string
 	toolPrefix string
 	tags       []string
+	keywords   []string
 	module     HostModule
 	rawDesc    abi.DescribeResponse
 	desc       abi.DescribeResponse
@@ -76,6 +78,7 @@ func buildManagedHostModule(
 		id:         id,
 		toolPrefix: effectivePrefix(mode, id, binding.ToolPrefix),
 		tags:       slices.Clone(binding.Tags),
+		keywords:   slices.Clone(binding.Keywords),
 		module:     binding.Module,
 		rawDesc:    desc,
 		desc:       effDesc,

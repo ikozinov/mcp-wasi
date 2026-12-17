@@ -1,6 +1,7 @@
 package mcphost_test
 
 import (
+	"encoding/json"
 	"fmt"
 	"net/http/httptest"
 	"os"
@@ -656,4 +657,124 @@ pipeline:
 			t.Fatalf("expected ext_respond to trigger via trusted headers, got isErr=%v text=%q", res.IsError, extractText(res))
 		}
 	})
+}
+
+func TestMCPHostDiscoveryProjectionAndCallTool(t *testing.T) {
+	ctx := t.Context()
+	dir := t.TempDir()
+	keys := testutil.GenerateTestKeys(t, dir, "dev")
+
+	helloBundle := filepath.Join(dir, "hello.mcpw")
+	evilBundle := filepath.Join(dir, "evil.mcpw")
+	testutil.PackBundleFile(t, fixturePath("hello.wasm"), helloV1Man, keys, helloBundle)
+	testutil.PackBundleFile(t, fixturePath("evil-module.wasm"), evilMan, keys, evilBundle)
+
+	polYAML := fmt.Sprintf(`version: "1"
+trusted_keys:
+  dev:
+    algorithm: ed25519
+    public_key_file: %q
+discovery:
+  enabled: true
+  pinned_tools:
+    - "hello_*"
+modules:
+  hello:
+    bundle: %q
+  evil:
+    bundle: %q
+    tool_keywords:
+      evil_ping: ["пинг"]
+`, keys.PubPem, helloBundle, evilBundle)
+
+	pol, err := policy.Parse([]byte(polYAML), dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	host, err := mcphost.NewHost(ctx, mcphost.Config{Mode: mcphost.ModeGateway, Policy: pol})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = host.Close(ctx) }()
+
+	httpSrv := httptest.NewServer(host.HTTPHandler("/mcp"))
+	defer httpSrv.Close()
+
+	c, err := client.NewStreamableHttpClient(httpSrv.URL + "/mcp")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer c.Close()
+	if sErr := c.Start(ctx); sErr != nil {
+		t.Fatal(sErr)
+	}
+	if _, iErr := c.Initialize(ctx, mcp.InitializeRequest{
+		Params: mcp.InitializeParams{ProtocolVersion: mcp.LATEST_PROTOCOL_VERSION, ClientInfo: mcp.Implementation{Name: "t", Version: "1"}},
+	}); iErr != nil {
+		t.Fatal(iErr)
+	}
+
+	listed, err := c.ListTools(ctx, mcp.ListToolsRequest{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var names []string
+	var searchDesc string
+	for _, tool := range listed.Tools {
+		names = append(names, tool.Name)
+		if tool.Name == "search_tools" {
+			searchDesc = tool.Description
+		}
+	}
+	if len(names) != 3 || !strings.Contains(strings.Join(names, ","), "hello_hello_world") ||
+		!strings.Contains(strings.Join(names, ","), "search_tools") ||
+		!strings.Contains(strings.Join(names, ","), "call_tool") {
+		t.Fatalf("expected pinned hello_hello_world + search_tools + call_tool, got: %v", names)
+	}
+	if !strings.Contains(searchDesc, "evil (") {
+		t.Fatalf("expected search_tools description to include deferred evil module summary, got: %q", searchDesc)
+	}
+
+	searchRes, err := c.CallTool(ctx, mcp.CallToolRequest{
+		Params: mcp.CallToolParams{
+			Name:      "search_tools",
+			Arguments: map[string]any{"query": "пинг"},
+		},
+	})
+	if err != nil || searchRes.IsError {
+		t.Fatalf("search_tools failed: res=%+v err=%v", searchRes, err)
+	}
+	extractMCPText := func(r *mcp.CallToolResult) string {
+		if r == nil || len(r.Content) == 0 {
+			return ""
+		}
+		if tc, ok := r.Content[0].(mcp.TextContent); ok {
+			return tc.Text
+		}
+		return ""
+	}
+	var parsed struct {
+		Matches []struct {
+			Name string `json:"name"`
+		} `json:"matches"`
+	}
+	if uErr := json.Unmarshal([]byte(extractMCPText(searchRes)), &parsed); uErr != nil {
+		t.Fatal(uErr)
+	}
+	if len(parsed.Matches) == 0 || parsed.Matches[0].Name != "evil_evil_ping" {
+		t.Fatalf("expected evil_evil_ping in search_tools output, got: %+v", parsed)
+	}
+
+	callRes, err := c.CallTool(ctx, mcp.CallToolRequest{
+		Params: mcp.CallToolParams{
+			Name: "call_tool",
+			Arguments: map[string]any{
+				"name":      "evil_evil_ping",
+				"arguments": map[string]any{},
+			},
+		},
+	})
+	if err != nil || callRes.IsError || extractMCPText(callRes) != "pong" {
+		t.Fatalf("call_tool failed: res=%+v err=%v", callRes, err)
+	}
 }

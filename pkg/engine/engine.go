@@ -362,6 +362,9 @@ func (e *Engine) validateNoCollisionsLocked(updatingID string, candidate abi.Des
 		prefix := e.prefixes[id]
 		for _, tool := range desc.Tools {
 			exposed := prefix + tool.Name
+			if e.policy.Discovery.Enabled && (exposed == MetaToolSearch || exposed == MetaToolCall) {
+				return fmt.Errorf("tool name %q in module %q conflicts with reserved discovery meta-tool", exposed, id)
+			}
 			if owner, dup := seenTools[exposed]; dup {
 				return fmt.Errorf("tool name collision %q between modules %q and %q", exposed, owner, id)
 			}
@@ -434,12 +437,14 @@ func (e *Engine) rebuildCatalogLocked() {
 			continue
 		}
 		modScopes := e.toolScopes[ms.id]
-		modTags := e.policy.Modules[ms.id].Tags
+		modPol := e.policy.Modules[ms.id]
+		modTags := modPol.Tags
 		for _, tool := range desc.Tools {
 			exposedName := ms.toolPrefix + tool.Name
 			effScopes := modScopes[tool.Name]
-			combinedTags := combineTags(modTags, tool.Tags)
-			td := buildToolDescriptor(exposedName, ms.id, tool, effScopes, combinedTags, false)
+			combinedTags := combineUniqueStrings(modTags, tool.Tags)
+			combinedKeywords := combineUniqueStrings(tool.Keywords, modPol.Keywords, modPol.ToolKeywords[tool.Name])
+			td := buildToolDescriptor(exposedName, ms.id, tool, effScopes, combinedTags, combinedKeywords, false)
 			base = append(base, td)
 			nextExposed[exposedName] = exposedToolEntry{
 				moduleID:        ms.id,
@@ -469,8 +474,9 @@ func (e *Engine) rebuildCatalogLocked() {
 		for _, tool := range hm.desc.Tools {
 			exposedName := hm.toolPrefix + tool.Name
 			effScopes := hm.scopes[tool.Name]
-			combinedTags := combineTags(hm.tags, tool.Tags)
-			td := buildToolDescriptor(exposedName, hm.id, tool, effScopes, combinedTags, true)
+			combinedTags := combineUniqueStrings(hm.tags, tool.Tags)
+			combinedKeywords := combineUniqueStrings(tool.Keywords, hm.keywords)
+			td := buildToolDescriptor(exposedName, hm.id, tool, effScopes, combinedTags, combinedKeywords, true)
 			base = append(base, td)
 			nextExposed[exposedName] = exposedToolEntry{
 				moduleID:        hm.id,
@@ -491,7 +497,7 @@ func (e *Engine) rebuildCatalogLocked() {
 func buildToolDescriptor(
 	exposedName, moduleID string,
 	tool abi.ToolSpec,
-	effScopes, combinedTags []string,
+	effScopes, combinedTags, combinedKeywords []string,
 	isHost bool,
 ) ToolDescriptor {
 	schema := slices.Clone(tool.InputSchema)
@@ -506,28 +512,35 @@ func buildToolDescriptor(
 		InputSchema:     schema,
 		EffectiveScopes: slices.Clone(effScopes),
 		Tags:            slices.Clone(combinedTags),
+		Keywords:        slices.Clone(combinedKeywords),
 		Annotations:     DeriveAnnotations(tool, effScopes),
 		IsHostTool:      isHost,
 	}
 }
 
-func combineTags(modTags, toolTags []string) []string {
-	if len(modTags) == 0 && len(toolTags) == 0 {
+func combineUniqueStrings(groups ...[]string) []string {
+	total := 0
+	for _, g := range groups {
+		total += len(g)
+	}
+	if total == 0 {
 		return nil
 	}
-	seen := make(map[string]struct{}, len(modTags)+len(toolTags))
-	out := make([]string, 0, len(modTags)+len(toolTags))
-	for _, t := range modTags {
-		if _, ok := seen[t]; !ok && t != "" {
-			seen[t] = struct{}{}
-			out = append(out, t)
+	seen := make(map[string]struct{}, total)
+	out := make([]string, 0, total)
+	for _, g := range groups {
+		for _, item := range g {
+			if item == "" {
+				continue
+			}
+			if _, ok := seen[item]; !ok {
+				seen[item] = struct{}{}
+				out = append(out, item)
+			}
 		}
 	}
-	for _, t := range toolTags {
-		if _, ok := seen[t]; !ok && t != "" {
-			seen[t] = struct{}{}
-			out = append(out, t)
-		}
+	if len(out) == 0 {
+		return nil
 	}
 	return out
 }
@@ -608,9 +621,42 @@ func (e *Engine) HasFilterTools() bool {
 	return e.mwEngine != nil && e.mwEngine.HasFilterTools()
 }
 
-// FilterTools runs active filter_tools middlewares on tools for sessionID/meta
-// and re-applies REQ-006 annotation clamping.
+// FilterTools runs active filter_tools middlewares on real tools for sessionID/meta,
+// re-applies REQ-006 annotation clamping, and applies discovery proxy projection when enabled.
 func (e *Engine) FilterTools(
+	ctx context.Context,
+	sessionID string,
+	meta abi.MWCallMeta,
+	tools []ToolDescriptor,
+) []ToolDescriptor {
+	e.mu.RLock()
+	disc := e.policy.Discovery
+	e.mu.RUnlock()
+
+	realInput := tools
+	if disc.Enabled {
+		realInput = stripMetaTools(tools)
+	}
+
+	realFiltered := e.filterRealTools(ctx, sessionID, meta, realInput)
+	if !disc.Enabled {
+		return realFiltered
+	}
+	return e.projectDiscoveryCatalog(realFiltered, disc)
+}
+
+func stripMetaTools(tools []ToolDescriptor) []ToolDescriptor {
+	out := make([]ToolDescriptor, 0, len(tools))
+	for _, td := range tools {
+		if td.Name == MetaToolSearch || td.Name == MetaToolCall {
+			continue
+		}
+		out = append(out, td)
+	}
+	return out
+}
+
+func (e *Engine) filterRealTools(
 	ctx context.Context,
 	sessionID string,
 	meta abi.MWCallMeta,
@@ -662,7 +708,8 @@ func (e *Engine) FilterTools(
 	return out
 }
 
-// ListTools ensures updates are applied and returns the filtered, clamped tool catalog.
+// ListTools ensures updates are applied and returns the filtered, clamped tool catalog
+// (projected to pinned_tools + search_tools + call_tool when discovery.enabled is true).
 func (e *Engine) ListTools(ctx context.Context, sessionID string, meta abi.MWCallMeta) []ToolDescriptor {
 	e.EnsureAllLatest(ctx)
 	base := e.BaseTools()
@@ -680,11 +727,28 @@ func (e *Engine) ListResourceTemplates(_ context.Context) []ResourceTemplateDesc
 	return out
 }
 
-// CallTool executes req through the Onion Middleware Pipeline and invokes the
-// underlying .mcpw ModuleSlot or native Go HostModule.
+// CallTool executes req through discovery meta-tools (when enabled), the Onion
+// Middleware Pipeline, and the underlying .mcpw ModuleSlot or native Go HostModule.
 func (e *Engine) CallTool(ctx context.Context, req CallRequest) CallResult {
 	e.EnsureAllLatest(ctx)
 
+	e.mu.RLock()
+	discEnabled := e.policy.Discovery.Enabled
+	e.mu.RUnlock()
+
+	if discEnabled {
+		switch req.Tool {
+		case MetaToolSearch:
+			return e.handleMetaSearchTools(ctx, req)
+		case MetaToolCall:
+			return e.handleMetaCallTool(ctx, req)
+		}
+	}
+
+	return e.callRealTool(ctx, req)
+}
+
+func (e *Engine) callRealTool(ctx context.Context, req CallRequest) CallResult {
 	e.mu.RLock()
 	em, known := e.exposedMeta[req.Tool]
 	e.mu.RUnlock()

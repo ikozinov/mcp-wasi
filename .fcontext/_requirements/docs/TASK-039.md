@@ -2,7 +2,7 @@
 id: TASK-039
 type: Task
 title: "Tool Discovery (2/3): Engine.SearchTools, Meta-Tools (search_tools & call_tool), Collision Guard & mcphost Projection"
-status: todo
+status: done
 priority: P1
 parent_id: REQ-012
 author: ivk

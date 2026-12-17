@@ -126,8 +126,15 @@ func (h *Host) syncServerRegistry(ctx context.Context) {
 	defer h.syncMu.Unlock()
 
 	baseTools := h.eng.BaseTools()
-	serverTools := make([]server.ServerTool, 0, len(baseTools))
+	metaTools := h.eng.MetaTools()
+	serverTools := make([]server.ServerTool, 0, len(baseTools)+len(metaTools))
 	for _, td := range baseTools {
+		serverTools = append(serverTools, server.ServerTool{
+			Tool:    toMCPTool(td),
+			Handler: h.makeToolHandler(td.Name),
+		})
+	}
+	for _, td := range metaTools {
 		serverTools = append(serverTools, server.ServerTool{
 			Tool:    toMCPTool(td),
 			Handler: h.makeToolHandler(td.Name),
@@ -186,12 +193,15 @@ func toMCPAnnotations(in *abi.ToolAnnotations) mcp.ToolAnnotation {
 }
 
 func (h *Host) filterTools(ctx context.Context, tools []mcp.Tool) []mcp.Tool {
-	if !h.eng.HasFilterTools() || len(tools) == 0 {
+	if (!h.eng.HasFilterTools() && !h.eng.HasDiscovery()) || len(tools) == 0 {
 		return tools
 	}
 
 	baseByName := make(map[string]engine.ToolDescriptor)
 	for _, td := range h.eng.BaseTools() {
+		baseByName[td.Name] = td
+	}
+	for _, td := range h.eng.MetaTools() {
 		baseByName[td.Name] = td
 	}
 

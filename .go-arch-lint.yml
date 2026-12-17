@@ -55,6 +55,8 @@ components:
     in: pkg/provider
   pkg_middleware:
     in: pkg/middleware
+  pkg_engine:
+    in: pkg/engine
   guest:
     in: sdk/guest
   mw_sdk:
@@ -113,6 +115,7 @@ deps:
       - wasmlint
       - pkg_policy
       - dlp
+      - runtime
       - updater
       - testutil
     canUse:
@@ -186,6 +189,19 @@ deps:
     mayDependOn:
       - pkg_middleware
       - pkg_abi
+  pkg_engine:
+    mayDependOn:
+      - pkg_engine
+      - pkg_abi
+      - pkg_bundle
+      - pkg_policy
+      - pkg_provider
+      - pkg_middleware
+      - middleware
+      - updater
+      - dlp
+      - runtime
+      - testutil
   pkg_abi:
     mayDependOn:
       - pkg_abi

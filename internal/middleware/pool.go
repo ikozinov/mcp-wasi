@@ -17,6 +17,7 @@ import (
 	wapi "github.com/tetratelabs/wazero/api"
 	"github.com/tetratelabs/wazero/imports/wasi_snapshot_preview1"
 
+	"github.com/ikozinov/mcp-wasi/internal/runtime"
 	"github.com/ikozinov/mcp-wasi/pkg/abi"
 	"github.com/ikozinov/mcp-wasi/pkg/policy"
 )
@@ -30,11 +31,12 @@ var defaultMWCompilationCache = wazero.NewCompilationCache()
 
 // PoolConfig configures an InstancePool for a single verified .mcpwm revision.
 type PoolConfig struct {
-	InstanceID      string
-	Limits          policy.EffectiveMiddlewareLimits
-	EffectiveConfig json.RawMessage
-	DeclaredHooks   []string
-	Logger          *slog.Logger
+	InstanceID       string
+	Limits           policy.EffectiveMiddlewareLimits
+	EffectiveConfig  json.RawMessage
+	DeclaredHooks    []string
+	CompilationCache *runtime.CompilationCache
+	Logger           *slog.Logger
 }
 
 // PoolStats exposes runtime counters for observability and testing.
@@ -376,9 +378,13 @@ func (p *InstancePool) ensureCompiled(ctx context.Context) (wazero.Runtime, waze
 	compileCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 30*time.Second)
 	defer cancel()
 
+	compCache := defaultMWCompilationCache
+	if p.cfg.CompilationCache != nil {
+		compCache = p.cfg.CompilationCache.Raw()
+	}
 	maxPages := p.cfg.Limits.MaxMemoryMB * mwPagesPerMiB
 	rtCfg := wazero.NewRuntimeConfig().
-		WithCompilationCache(defaultMWCompilationCache).
+		WithCompilationCache(compCache).
 		WithCloseOnContextDone(true).
 		WithMemoryLimitPages(maxPages)
 	rt := wazero.NewRuntimeWithConfig(compileCtx, rtCfg)

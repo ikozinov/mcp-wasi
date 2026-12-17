@@ -135,6 +135,19 @@ linters:
           deny:
             - pkg: "github.com/ikozinov/mcp-wasi/internal/testutil"
               desc: "internal/testutil may only be imported by tests"
+        pkg-no-transport-or-oci:
+          list-mode: lax
+          files:
+            - "**/pkg/**"
+          deny:
+            - pkg: "github.com/mark3labs/mcp-go"
+              desc: "pkg/* must not depend on mark3labs/mcp-go"
+            - pkg: "oras.land/oras-go/v2"
+              desc: "pkg/* must not depend on oras-go"
+            - pkg: "github.com/opencontainers/image-spec"
+              desc: "pkg/* must not depend on opencontainers/image-spec"
+            - pkg: "github.com/opencontainers/go-digest"
+              desc: "pkg/* must not depend on opencontainers/go-digest"
   exclusions:
     rules:
       - path: 'cmd/'

@@ -46,12 +46,13 @@ type HostHandlers struct {
 
 // Config configures a wazero Reactor Module instance.
 type Config struct {
-	ModuleID    string
-	MaxMemoryMB uint32
-	CallTimeout time.Duration
-	Mounts      []Mount
-	Handlers    HostHandlers
-	Logger      *slog.Logger
+	ModuleID         string
+	MaxMemoryMB      uint32
+	CallTimeout      time.Duration
+	Mounts           []Mount
+	Handlers         HostHandlers
+	CompilationCache *CompilationCache
+	Logger           *slog.Logger
 }
 
 // Module wraps a compiled wazero Wasm module and manages a single-threaded
@@ -87,7 +88,7 @@ func NewModule(ctx context.Context, wasmBytes []byte, cfg Config) (*Module, erro
 
 	maxPages := cfg.MaxMemoryMB * pagesPerMiB
 	rtCfg := wazero.NewRuntimeConfig().
-		WithCompilationCache(defaultCompilationCache).
+		WithCompilationCache(cfg.CompilationCache.Raw()).
 		WithCloseOnContextDone(true).
 		WithMemoryLimitPages(maxPages)
 	rt := wazero.NewRuntimeWithConfig(ctx, rtCfg)

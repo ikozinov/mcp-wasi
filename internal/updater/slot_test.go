@@ -16,6 +16,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/ikozinov/mcp-wasi/internal/runtime"
 	"github.com/ikozinov/mcp-wasi/internal/testutil"
 	"github.com/ikozinov/mcp-wasi/internal/updater"
 	"github.com/ikozinov/mcp-wasi/pkg/abi"
@@ -711,4 +712,151 @@ capabilities:
 			t.Fatalf("expected warning log for zero allowed tools, got: %s", logBuf.String())
 		}
 	})
+}
+
+type memDescribeCache struct {
+	mu   sync.RWMutex
+	data map[string]abi.DescribeResponse
+	hits atomic.Int64
+}
+
+func newMemDescribeCache() *memDescribeCache {
+	return &memDescribeCache{data: make(map[string]abi.DescribeResponse)}
+}
+
+func (c *memDescribeCache) Get(sha string) (abi.DescribeResponse, bool) {
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	v, ok := c.data[sha]
+	if ok {
+		c.hits.Add(1)
+	}
+	return v, ok
+}
+
+func (c *memDescribeCache) Set(sha string, desc abi.DescribeResponse) {
+	c.mu.Lock()
+	c.data[sha] = desc
+	c.mu.Unlock()
+}
+
+func TestLazyModuleSlotIdleEvictionAndConcurrency(t *testing.T) {
+	t.Parallel()
+	ctx := t.Context()
+	dir := t.TempDir()
+	keys := testutil.GenerateTestKeys(t, dir, "dev")
+
+	bundlePath := filepath.Join(dir, "hello.mcpw")
+	v2Stage := filepath.Join(dir, "hello-v2.mcpw")
+	testutil.PackBundleFile(t, fixturePath("hello.wasm"), helloV1Manifest, keys, bundlePath)
+	testutil.PackBundleFile(t, fixturePath("hello-v2.wasm"), helloV2Manifest, keys, v2Stage)
+
+	compCache := runtime.NewCompilationCache()
+	defer func() { _ = compCache.Close(ctx) }()
+	descCache := newMemDescribeCache()
+
+	lazyPol := defaultTestPolicy(bundlePath)
+	lazyPol.EffectiveLimits.InitMode = policy.ModuleInitModeLazy
+	lazyPol.EffectiveLimits.IdleTimeout = 40 * time.Millisecond
+
+	slot1 := updater.NewModuleSlot(updater.SlotConfig{
+		ModuleID:         "lazy-1",
+		BundlePath:       bundlePath,
+		Policy:           lazyPol,
+		TrustedKeys:      map[string]ed25519.PublicKey{keys.KeyID: keys.Pub},
+		CompilationCache: compCache,
+		DescribeCache:    descCache,
+	})
+	if err := slot1.LoadInitial(ctx); err != nil {
+		t.Fatalf("slot1 LoadInitial: %v", err)
+	}
+	defer func() { _ = slot1.Close(ctx) }()
+
+	if slot1.HasLiveInstance() {
+		t.Fatal("expected lazy slot1 to have no live Wasm instance after LoadInitial")
+	}
+
+	// Second slot with same bundle SHA hits DescribeCache without probing Wasm.
+	slot2 := updater.NewModuleSlot(updater.SlotConfig{
+		ModuleID:         "lazy-2",
+		BundlePath:       bundlePath,
+		Policy:           lazyPol,
+		TrustedKeys:      map[string]ed25519.PublicKey{keys.KeyID: keys.Pub},
+		CompilationCache: compCache,
+		DescribeCache:    descCache,
+	})
+	if err := slot2.LoadInitial(ctx); err != nil {
+		t.Fatalf("slot2 LoadInitial: %v", err)
+	}
+	defer func() { _ = slot2.Close(ctx) }()
+
+	if slot2.HasLiveInstance() {
+		t.Fatal("expected lazy slot2 to have no live Wasm instance after LoadInitial")
+	}
+	if descCache.hits.Load() != 1 {
+		t.Fatalf("expected 1 DescribeCache hit for slot2, got %d", descCache.hits.Load())
+	}
+
+	// First CallTool lazily instantiates and succeeds.
+	resp, err := slot1.CallTool(ctx, abi.CallToolRequest{
+		Name:      "hello_world",
+		Arguments: json.RawMessage(`{"name":"Lazy"}`),
+	})
+	if err != nil || resp.IsError || resp.Content[0].Text != "Hello, Lazy!" {
+		t.Fatalf("lazy CallTool failed: resp=%+v err=%v", resp, err)
+	}
+	if !slot1.HasLiveInstance() {
+		t.Fatal("expected slot1 to hold a live instance immediately after CallTool")
+	}
+
+	// Wait for idle_timeout eviction.
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		if !slot1.HasLiveInstance() && slot1.EvictionCount() >= 1 {
+			break
+		}
+		time.Sleep(15 * time.Millisecond)
+	}
+	if slot1.HasLiveInstance() || slot1.EvictionCount() < 1 {
+		t.Fatalf("expected idle_timeout eviction, live=%v evictions=%d", slot1.HasLiveInstance(), slot1.EvictionCount())
+	}
+
+	// Subsequent CallTool transparently re-instantiates.
+	resp2, err := slot1.CallTool(ctx, abi.CallToolRequest{
+		Name:      "hello_world",
+		Arguments: json.RawMessage(`{"name":"Again"}`),
+	})
+	if err != nil || resp2.IsError || resp2.Content[0].Text != "Hello, Again!" {
+		t.Fatalf("re-instantiated CallTool failed: resp=%+v err=%v", resp2, err)
+	}
+
+	// Concurrent calls racing with short idle_timeout under -race.
+	var wg sync.WaitGroup
+	for i := range 8 {
+		wg.Add(1)
+		go func(idx int) {
+			defer wg.Done()
+			if idx%3 == 0 {
+				time.Sleep(35 * time.Millisecond)
+			}
+			r, callErr := slot1.CallTool(ctx, abi.CallToolRequest{
+				Name:      "hello_world",
+				Arguments: json.RawMessage(`{"name":"Race"}`),
+			})
+			if callErr != nil || r.IsError || r.Content[0].Text != "Hello, Race!" {
+				t.Errorf("concurrent CallTool failed: resp=%+v err=%v", r, callErr)
+			}
+		}(i)
+	}
+	wg.Wait()
+
+	// In-place update on a lazy slot still shadow-probes and swaps cleanly.
+	atomicCopyFile(t, v2Stage, bundlePath)
+	respV2, err := slot1.CallTool(ctx, abi.CallToolRequest{
+		Name:      "hello_world",
+		Arguments: json.RawMessage(`{"name":"V2"}`),
+	})
+	if err != nil || respV2.IsError || respV2.Content[0].Text != "Hello v2, V2!" {
+		t.Fatalf("lazy in-place update failed: resp=%+v err=%v", respV2, err)
+	}
 }

@@ -15,6 +15,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/ikozinov/mcp-wasi/internal/runtime"
 	"github.com/ikozinov/mcp-wasi/internal/updater"
 	"github.com/ikozinov/mcp-wasi/internal/wasmlint"
 	"github.com/ikozinov/mcp-wasi/pkg/abi"
@@ -35,15 +36,16 @@ type mwRevision struct {
 
 // SlotConfig configures a MiddlewareSlot backed by a signed .mcpwm bundle.
 type SlotConfig struct {
-	InstanceID   string
-	MiddlewareID string
-	BundlePath   string
-	TrustedKeys  map[string]ed25519.PublicKey
-	Limits       policy.EffectiveMiddlewareLimits
-	MWDefConfig  map[string]any
-	StepConfig   map[string]any
-	Trigger      updater.UpdateTrigger
-	Logger       *slog.Logger
+	InstanceID       string
+	MiddlewareID     string
+	BundlePath       string
+	TrustedKeys      map[string]ed25519.PublicKey
+	Limits           policy.EffectiveMiddlewareLimits
+	MWDefConfig      map[string]any
+	StepConfig       map[string]any
+	CompilationCache *runtime.CompilationCache
+	Trigger          updater.UpdateTrigger
+	Logger           *slog.Logger
 }
 
 // MiddlewareSlot manages the active .mcpwm revision, Warm Instance Pool, and
@@ -255,11 +257,12 @@ func (s *MiddlewareSlot) loadRevision(ctx context.Context, bundleBytes []byte, w
 	}
 
 	pool := NewInstancePool(b.WasmBytes, PoolConfig{
-		InstanceID:      s.cfg.InstanceID,
-		Limits:          s.cfg.Limits,
-		EffectiveConfig: effectiveCfg,
-		DeclaredHooks:   hooks,
-		Logger:          s.logger,
+		InstanceID:       s.cfg.InstanceID,
+		Limits:           s.cfg.Limits,
+		EffectiveConfig:  effectiveCfg,
+		DeclaredHooks:    hooks,
+		CompilationCache: s.cfg.CompilationCache,
+		Logger:           s.logger,
 	})
 
 	if warmup {

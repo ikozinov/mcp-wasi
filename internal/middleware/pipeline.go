@@ -13,6 +13,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/ikozinov/mcp-wasi/internal/runtime"
 	"github.com/ikozinov/mcp-wasi/internal/updater"
 	"github.com/ikozinov/mcp-wasi/pkg/abi"
 	pkgmw "github.com/ikozinov/mcp-wasi/pkg/middleware"
@@ -45,6 +46,8 @@ type CallResult struct {
 	Response      abi.CallToolResponse
 	CallOrigin    string
 	EscalateModel string
+	AuditTags     map[string]string
+	DurationMS    int64
 }
 
 // EngineConfig configures the middleware Onion Pipeline Engine.
@@ -54,6 +57,7 @@ type EngineConfig struct {
 	AuditSink           pkgmw.AuditSink
 	ResponseCache       pkgmw.ResponseCache
 	WorkspaceSpillStore pkgmw.WorkspaceSpillStore
+	CompilationCache    *runtime.CompilationCache
 	Trigger             updater.UpdateTrigger
 	Logger              *slog.Logger
 }
@@ -149,15 +153,16 @@ func buildStepMiddleware(
 		return NewBuiltin(def.Builtin, stepPol.EffectiveInstanceID, stepPol.Config, def.Config)
 	}
 	slot := NewMiddlewareSlot(SlotConfig{
-		InstanceID:   stepPol.EffectiveInstanceID,
-		MiddlewareID: stepPol.Middleware,
-		BundlePath:   def.Bundle,
-		TrustedKeys:  cfg.Policy.ResolvedKeys,
-		Limits:       def.EffectiveLimits,
-		MWDefConfig:  def.Config,
-		StepConfig:   stepPol.Config,
-		Trigger:      cfg.Trigger,
-		Logger:       logger,
+		InstanceID:       stepPol.EffectiveInstanceID,
+		MiddlewareID:     stepPol.Middleware,
+		BundlePath:       def.Bundle,
+		TrustedKeys:      cfg.Policy.ResolvedKeys,
+		Limits:           def.EffectiveLimits,
+		MWDefConfig:      def.Config,
+		StepConfig:       stepPol.Config,
+		CompilationCache: cfg.CompilationCache,
+		Trigger:          cfg.Trigger,
+		Logger:           logger,
 	})
 	if err := slot.LoadInitial(ctx); err != nil {
 		return nil, err
@@ -431,6 +436,8 @@ func (e *Engine) ExecuteCall(ctx context.Context, req CallRequest, invoker ToolI
 		Response:      st.resp,
 		CallOrigin:    st.callOrigin,
 		EscalateModel: st.hints.EscalateModel,
+		AuditTags:     maps.Clone(st.auditTags),
+		DurationMS:    st.durationMS,
 	}
 }
 

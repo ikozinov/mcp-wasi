@@ -2,7 +2,7 @@
 id: TASK-034
 type: Task
 title: "Embeddable SDK M1 (2/3): Transport-Agnostic pkg/engine, Shared CompilationCache, Lazy .mcpw + Idle Eviction & HostModule Native Tools"
-status: todo
+status: done
 priority: P1
 parent_id: REQ-011
 author: ivk

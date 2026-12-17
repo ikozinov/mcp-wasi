@@ -586,3 +586,342 @@ pipeline:
 		}
 	})
 }
+
+type modeApprovalHandler struct {
+	mu    sync.Mutex
+	mode  pkgmw.ApprovalMode
+	by    string
+	calls []pkgmw.ApprovalRequest
+}
+
+func (h *modeApprovalHandler) RequestApproval(_ context.Context, req pkgmw.ApprovalRequest) (pkgmw.ApprovalDecision, error) {
+	h.mu.Lock()
+	h.calls = append(h.calls, req)
+	mode := h.mode
+	by := h.by
+	h.mu.Unlock()
+	return pkgmw.ApprovalDecision{
+		Mode:       mode,
+		ApprovedBy: by,
+	}, nil
+}
+
+func TestAsyncHITLRestartSafeDryRunAndAntiTamper(t *testing.T) {
+	t.Parallel()
+	ctx := t.Context()
+	dir := t.TempDir()
+	keys := testutil.GenerateTestKeys(t, dir, "mw-dev")
+	wasmPath := filepath.Join("..", "..", "dist", "fixtures", "evil-mw.wasm")
+	const mwMan = `schema_version: "1"
+kind: "middleware"
+name: "evil-mw"
+version: "1.0.0"
+abi_version: 1
+middleware:
+  hooks: ["filter_tools", "pre_call", "post_call"]
+`
+
+	outerBundle := filepath.Join(dir, "outer.mcpwm")
+	gateBundle := filepath.Join(dir, "gate.mcpwm")
+	gateChangedBundle := filepath.Join(dir, "gate-changed.mcpwm")
+	packMiddlewareFile(t, wasmPath, mwMan, `{"mode":"post_record_origin","record_origin_in_text":true}`, keys, outerBundle)
+	packMiddlewareFile(t, wasmPath, mwMan, `{"mode":"require_approval"}`, keys, gateBundle)
+	packMiddlewareFile(t, wasmPath, mwMan, `{"mode":"require_approval","audit_tag":"v2"}`, keys, gateChangedBundle)
+
+	buildPolicy := func(killSwitchRO bool, gatePath string, secondGate bool) *policy.Policy {
+		extraStep := ""
+		if secondGate {
+			extraStep = `
+  - middleware: "gate"
+    instance_id: "gate_2"`
+		}
+		roStr := "false"
+		if killSwitchRO {
+			roStr = "true"
+		}
+		return parseTestPolicy(t, keys.PubPem, `
+middlewares:
+  ks:
+    builtin: "kill_switch"
+    config:
+      read_only: `+roStr+`
+  outer:
+    bundle: `+jsonString(outerBundle)+`
+  gate:
+    bundle: `+jsonString(gatePath)+`
+pipeline:
+  - middleware: "ks"
+    instance_id: "ks_step"
+  - middleware: "outer"
+    instance_id: "outer_step"
+  - middleware: "gate"
+    instance_id: "gate_1"`+extraStep)
+	}
+
+	t.Run("defer unwinds post_call, survives JSON restart, and resumes with approve or dry_run", func(t *testing.T) {
+		pol1 := buildPolicy(false, gateBundle, false)
+		audit1 := &recordingAuditSink{}
+		deferHandler := &modeApprovalHandler{mode: pkgmw.ApprovalModeDefer}
+		eng1, err := middleware.NewEngine(ctx, middleware.EngineConfig{
+			Policy:          pol1,
+			ApprovalHandler: deferHandler,
+			AuditSink:       audit1,
+		})
+		if err != nil {
+			t.Fatalf("NewEngine 1: %v", err)
+		}
+		defer func() { _ = eng1.Close(ctx) }()
+
+		invoked := 0
+		res1 := eng1.ExecuteCall(ctx, middleware.CallRequest{
+			SessionID:       "s-hitl",
+			ModuleID:        "jira",
+			Tool:            "jira_delete_issue",
+			RawTool:         "delete_issue",
+			EffectiveScopes: []string{"issues:delete"},
+			Args:            json.RawMessage(`{"issue":"PROJ-42"}`),
+		}, func(_ context.Context, _ json.RawMessage) (abi.CallToolResponse, error) {
+			invoked++
+			return abi.CallToolResponse{Content: []abi.ContentBlock{{Type: "text", Text: "deleted"}}}, nil
+		})
+		if invoked != 0 {
+			t.Fatalf("tool must not be invoked on defer, got %d", invoked)
+		}
+		if res1.PendingApproval == nil || res1.CallOrigin != abi.MWOriginApprovalPending || res1.Response.IsError {
+			t.Fatalf("expected non-error PendingApproval with origin approval_pending, got: %+v", res1)
+		}
+		if !strings.Contains(res1.Response.Content[0].Text, "[origin=approval_pending]") {
+			t.Fatalf("expected outer post_call to unwind with approval_pending, got: %+v", res1.Response)
+		}
+		evs1 := audit1.snapshot()
+		if len(evs1) == 0 || evs1[len(evs1)-1].EventType != "approval_pending" {
+			t.Fatalf("expected approval_pending audit event, got: %+v", evs1)
+		}
+
+		// Simulate process restart via JSON round-trip of PendingApproval into brand new Engine.
+		rawCheckpoint, err := json.Marshal(res1.PendingApproval)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var restored pkgmw.PendingApproval
+		if uErr := json.Unmarshal(rawCheckpoint, &restored); uErr != nil {
+			t.Fatal(uErr)
+		}
+
+		pol2 := buildPolicy(false, gateBundle, false)
+		audit2 := &recordingAuditSink{}
+		eng2, err := middleware.NewEngine(ctx, middleware.EngineConfig{
+			Policy:          pol2,
+			ApprovalHandler: pkgmw.FailClosedApprovalHandler{}, // handler must NOT be needed when valid grant matches!
+			AuditSink:       audit2,
+		})
+		if err != nil {
+			t.Fatalf("NewEngine 2: %v", err)
+		}
+		defer func() { _ = eng2.Close(ctx) }()
+
+		grant := &pkgmw.ApprovalGrant{
+			StepInstanceID:  restored.StepInstanceID,
+			StepFingerprint: restored.StepFingerprint,
+			Tool:            restored.Tool,
+			ArgsSHA256:      restored.ArgsSHA256,
+			Mode:            pkgmw.ApprovalModeApprove,
+			ApprovedBy:      "alice@example.com",
+		}
+		res2 := eng2.ExecuteCall(ctx, middleware.CallRequest{
+			SessionID:       "s-hitl",
+			ModuleID:        "jira",
+			Tool:            "jira_delete_issue",
+			RawTool:         "delete_issue",
+			EffectiveScopes: []string{"issues:delete"},
+			Args:            restored.CanonicalArgs,
+			ApprovalGrant:   grant,
+		}, func(_ context.Context, finalArgs json.RawMessage) (abi.CallToolResponse, error) {
+			invoked++
+			return abi.CallToolResponse{Content: []abi.ContentBlock{{Type: "text", Text: "deleted:" + string(finalArgs)}}}, nil
+		})
+		if invoked != 1 || res2.Response.IsError || res2.CallOrigin != abi.MWOriginTool {
+			t.Fatalf("expected resumed call to invoke tool once, got invoked=%d res=%+v", invoked, res2)
+		}
+		if res2.AuditTags["approved_by"] != "alice@example.com" {
+			t.Fatalf("expected approved_by audit tag, got: %+v", res2.AuditTags)
+		}
+
+		// DryRun via ApprovalGrant skips invoker, unwinds post_call, and returns plan.
+		dryGrant := &pkgmw.ApprovalGrant{
+			StepInstanceID:  restored.StepInstanceID,
+			StepFingerprint: restored.StepFingerprint,
+			Tool:            restored.Tool,
+			ArgsSHA256:      restored.ArgsSHA256,
+			Mode:            pkgmw.ApprovalModeDryRun,
+			ApprovedBy:      "bob@example.com",
+		}
+		resDry := eng2.ExecuteCall(ctx, middleware.CallRequest{
+			SessionID:       "s-hitl",
+			ModuleID:        "jira",
+			Tool:            "jira_delete_issue",
+			RawTool:         "delete_issue",
+			EffectiveScopes: []string{"issues:delete"},
+			Args:            restored.CanonicalArgs,
+			ApprovalGrant:   dryGrant,
+		}, func(_ context.Context, _ json.RawMessage) (abi.CallToolResponse, error) {
+			invoked++
+			return abi.CallToolResponse{}, nil
+		})
+		if invoked != 1 {
+			t.Fatalf("dry_run must NOT call ToolInvoker, invoked=%d", invoked)
+		}
+		if resDry.Response.IsError || resDry.CallOrigin != abi.MWOriginRespond || resDry.AuditTags["dry_run"] != "true" {
+			t.Fatalf("unexpected dry_run result: %+v", resDry)
+		}
+		if !strings.Contains(resDry.Response.Content[0].Text, `"dry_run":true`) || !strings.Contains(resDry.Response.Content[0].Text, "[origin=respond]") {
+			t.Fatalf("expected dry_run JSON plan and post_call unwind, got: %+v", resDry.Response)
+		}
+	})
+
+	t.Run("adversarial tamper and bypass checks fail closed", func(t *testing.T) {
+		pol := buildPolicy(false, gateBundle, false)
+		eng, err := middleware.NewEngine(ctx, middleware.EngineConfig{
+			Policy:          pol,
+			ApprovalHandler: &modeApprovalHandler{mode: pkgmw.ApprovalModeDefer},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer func() { _ = eng.Close(ctx) }()
+
+		paused := eng.ExecuteCall(ctx, middleware.CallRequest{
+			SessionID:       "s-adv",
+			ModuleID:        "jira",
+			Tool:            "jira_delete_issue",
+			RawTool:         "delete_issue",
+			EffectiveScopes: []string{"issues:delete"},
+			Args:            json.RawMessage(`{"issue":"PROJ-1"}`),
+		}, func(_ context.Context, _ json.RawMessage) (abi.CallToolResponse, error) {
+			t.Fatal("invoker must not run during defer")
+			return abi.CallToolResponse{}, nil
+		})
+		pa := paused.PendingApproval
+		if pa == nil {
+			t.Fatal("expected PendingApproval")
+		}
+		baseGrant := pkgmw.ApprovalGrant{
+			StepInstanceID:  pa.StepInstanceID,
+			StepFingerprint: pa.StepFingerprint,
+			Tool:            pa.Tool,
+			ArgsSHA256:      pa.ArgsSHA256,
+			Mode:            pkgmw.ApprovalModeApprove,
+			ApprovedBy:      "alice",
+		}
+
+		// 1. Mutate 1 field in Arguments -> APPROVAL_GRANT_MISMATCH.
+		invoked := 0
+		tamperedArgs := eng.ExecuteCall(ctx, middleware.CallRequest{
+			SessionID:       "s-adv",
+			ModuleID:        "jira",
+			Tool:            "jira_delete_issue",
+			RawTool:         "delete_issue",
+			EffectiveScopes: []string{"issues:delete"},
+			Args:            json.RawMessage(`{"issue":"PROJ-999"}`),
+			ApprovalGrant:   &baseGrant,
+		}, func(_ context.Context, _ json.RawMessage) (abi.CallToolResponse, error) {
+			invoked++
+			return abi.CallToolResponse{}, nil
+		})
+		if invoked != 0 || !tamperedArgs.Response.IsError || !strings.Contains(tamperedArgs.Response.Error, "APPROVAL_GRANT_MISMATCH") {
+			t.Fatalf("expected APPROVAL_GRANT_MISMATCH on tampered args, got: %+v", tamperedArgs)
+		}
+
+		// 2. Swap Tool name -> APPROVAL_GRANT_MISMATCH.
+		tamperedTool := eng.ExecuteCall(ctx, middleware.CallRequest{
+			SessionID:       "s-adv",
+			ModuleID:        "jira",
+			Tool:            "jira_other_tool",
+			RawTool:         "other_tool",
+			EffectiveScopes: []string{"issues:delete"},
+			Args:            pa.CanonicalArgs,
+			ApprovalGrant:   &baseGrant,
+		}, func(_ context.Context, _ json.RawMessage) (abi.CallToolResponse, error) {
+			invoked++
+			return abi.CallToolResponse{}, nil
+		})
+		if invoked != 0 || !tamperedTool.Response.IsError || !strings.Contains(tamperedTool.Response.Error, "APPROVAL_GRANT_MISMATCH") {
+			t.Fatalf("expected APPROVAL_GRANT_MISMATCH on swapped tool, got: %+v", tamperedTool)
+		}
+
+		// 3. Middleware config/fingerprint change -> APPROVAL_GRANT_MISMATCH.
+		engChanged, err := middleware.NewEngine(ctx, middleware.EngineConfig{
+			Policy:          buildPolicy(false, gateChangedBundle, false),
+			ApprovalHandler: pkgmw.FailClosedApprovalHandler{},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer func() { _ = engChanged.Close(ctx) }()
+		changedFP := engChanged.ExecuteCall(ctx, middleware.CallRequest{
+			SessionID:       "s-adv",
+			ModuleID:        "jira",
+			Tool:            pa.Tool,
+			RawTool:         pa.RawTool,
+			EffectiveScopes: []string{"issues:delete"},
+			Args:            pa.CanonicalArgs,
+			ApprovalGrant:   &baseGrant,
+		}, func(_ context.Context, _ json.RawMessage) (abi.CallToolResponse, error) {
+			invoked++
+			return abi.CallToolResponse{}, nil
+		})
+		if invoked != 0 || !changedFP.Response.IsError || !strings.Contains(changedFP.Response.Error, "APPROVAL_GRANT_MISMATCH") {
+			t.Fatalf("expected APPROVAL_GRANT_MISMATCH on changed StepFingerprint, got: %+v", changedFP)
+		}
+
+		// 4. Enabling kill_switch at step 1 during pause blocks resume even with valid grant!
+		engKS, err := middleware.NewEngine(ctx, middleware.EngineConfig{
+			Policy:          buildPolicy(true, gateBundle, false),
+			ApprovalHandler: pkgmw.FailClosedApprovalHandler{},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer func() { _ = engKS.Close(ctx) }()
+		blockedByKS := engKS.ExecuteCall(ctx, middleware.CallRequest{
+			SessionID:       "s-adv",
+			ModuleID:        "jira",
+			Tool:            pa.Tool,
+			RawTool:         pa.RawTool,
+			EffectiveScopes: []string{"issues:delete"},
+			Args:            pa.CanonicalArgs,
+			ApprovalGrant:   &baseGrant,
+		}, func(_ context.Context, _ json.RawMessage) (abi.CallToolResponse, error) {
+			invoked++
+			return abi.CallToolResponse{}, nil
+		})
+		if invoked != 0 || !blockedByKS.Response.IsError || blockedByKS.CallOrigin != abi.MWOriginDeny {
+			t.Fatalf("expected kill_switch at step 1 to block resumed call, got: %+v", blockedByKS)
+		}
+
+		// 5. Second independent gate at step k+1 still pauses after step k grant is consumed.
+		engTwoGates, err := middleware.NewEngine(ctx, middleware.EngineConfig{
+			Policy:          buildPolicy(false, gateBundle, true),
+			ApprovalHandler: &modeApprovalHandler{mode: pkgmw.ApprovalModeDefer},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer func() { _ = engTwoGates.Close(ctx) }()
+		resSecondGate := engTwoGates.ExecuteCall(ctx, middleware.CallRequest{
+			SessionID:       "s-adv",
+			ModuleID:        "jira",
+			Tool:            pa.Tool,
+			RawTool:         pa.RawTool,
+			EffectiveScopes: []string{"issues:delete"},
+			Args:            pa.CanonicalArgs,
+			ApprovalGrant:   &baseGrant,
+		}, func(_ context.Context, _ json.RawMessage) (abi.CallToolResponse, error) {
+			invoked++
+			return abi.CallToolResponse{}, nil
+		})
+		if invoked != 0 || resSecondGate.PendingApproval == nil || resSecondGate.PendingApproval.StepInstanceID != "gate_2" {
+			t.Fatalf("expected second gate gate_2 to pause after gate_1 grant, got: %+v", resSecondGate)
+		}
+	})
+}

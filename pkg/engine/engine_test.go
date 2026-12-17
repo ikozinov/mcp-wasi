@@ -482,3 +482,133 @@ modules:
 		t.Fatalf("expected hello-a after re-instantiation, got: %+v", resA2)
 	}
 }
+
+type deferOnceApprovalHandler struct {
+	mode pkgmw.ApprovalMode
+	by   string
+}
+
+func (h *deferOnceApprovalHandler) RequestApproval(_ context.Context, _ pkgmw.ApprovalRequest) (pkgmw.ApprovalDecision, error) {
+	return pkgmw.ApprovalDecision{
+		Mode:       h.mode,
+		ApprovedBy: h.by,
+	}, nil
+}
+
+func TestEngineRestartSafeAsyncHITL(t *testing.T) {
+	t.Parallel()
+	ctx := t.Context()
+	dir := t.TempDir()
+	keys := testutil.GenerateTestKeys(t, dir, "dev")
+
+	const evilMWMan = `schema_version: "1"
+kind: "middleware"
+name: "evil-mw"
+version: "1.0.0"
+abi_version: 1
+middleware:
+  hooks: ["filter_tools", "pre_call", "post_call"]
+`
+	gateBundle := filepath.Join(dir, "gate.mcpwm")
+	packMiddlewareFile(t, fixturePath("evil-mw.wasm"), evilMWMan, `{"mode":"require_approval"}`, keys, gateBundle)
+
+	polYAML := fmt.Sprintf(`version: "1"
+trusted_keys:
+  dev:
+    algorithm: ed25519
+    public_key_file: %q
+middlewares:
+  gate:
+    bundle: %q
+pipeline:
+  - middleware: "gate"
+    instance_id: "exec_gate"
+`, keys.PubPem, gateBundle)
+
+	pol, err := policy.ParseBytes([]byte(polYAML), dir, policy.LoadOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	hostMod := &fakeHostModule{
+		id: "ops",
+		tools: []abi.ToolSpec{{
+			Name:        "deploy",
+			Description: "Deploy service",
+			Scopes:      []string{"deploy:write"},
+			InputSchema: json.RawMessage(`{"type":"object","properties":{"env":{"type":"string"}}}`),
+		}},
+	}
+
+	eng1, err := engine.New(ctx, engine.Config{
+		Mode:            engine.ModeGateway,
+		Policy:          pol,
+		ApprovalHandler: &deferOnceApprovalHandler{mode: pkgmw.ApprovalModeDefer},
+		HostModules: []engine.HostModuleBinding{{
+			Module: hostMod,
+			Tools:  policy.ToolsPolicy{Mode: policy.ToolsModeRW},
+		}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	paused := eng1.CallTool(ctx, engine.CallRequest{
+		SessionID: "sess-1",
+		Tool:      "ops_deploy",
+		Arguments: json.RawMessage(`{"env":"prod"}`),
+	})
+	if paused.PendingApproval == nil || paused.CallOrigin != abi.MWOriginApprovalPending {
+		t.Fatalf("expected PendingApproval, got: %+v", paused)
+	}
+	rawCheckpoint, err := json.Marshal(paused.PendingApproval)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = eng1.Close(ctx)
+
+	// Recreate a brand new Engine (simulating process restart) and resume from JSON checkpoint.
+	var checkpoint pkgmw.PendingApproval
+	if uErr := json.Unmarshal(rawCheckpoint, &checkpoint); uErr != nil {
+		t.Fatal(uErr)
+	}
+
+	audit2 := &recordingAuditSink{}
+	eng2, err := engine.New(ctx, engine.Config{
+		Mode:            engine.ModeGateway,
+		Policy:          pol,
+		ApprovalHandler: pkgmw.FailClosedApprovalHandler{},
+		AuditSink:       audit2,
+		HostModules: []engine.HostModuleBinding{{
+			Module: hostMod,
+			Tools:  policy.ToolsPolicy{Mode: policy.ToolsModeRW},
+		}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = eng2.Close(ctx) }()
+
+	resumed := eng2.CallTool(ctx, engine.CallRequest{
+		SessionID: "sess-1",
+		Tool:      checkpoint.Tool,
+		Arguments: checkpoint.CanonicalArgs,
+		ApprovalGrant: &pkgmw.ApprovalGrant{
+			StepInstanceID:  checkpoint.StepInstanceID,
+			StepFingerprint: checkpoint.StepFingerprint,
+			Tool:            checkpoint.Tool,
+			ArgsSHA256:      checkpoint.ArgsSHA256,
+			Mode:            pkgmw.ApprovalModeApprove,
+			ApprovedBy:      "operator-1",
+		},
+	})
+	if resumed.Response.IsError || resumed.CallOrigin != abi.MWOriginTool {
+		t.Fatalf("expected resumed call to succeed, got: %+v", resumed)
+	}
+	if resumed.AuditTags["approved_by"] != "operator-1" {
+		t.Fatalf("expected approved_by tag, got: %+v", resumed.AuditTags)
+	}
+	if len(audit2.snapshot()) != 1 || audit2.snapshot()[0].Tags["approved_by"] != "operator-1" {
+		t.Fatalf("expected audit event with approved_by=operator-1, got: %+v", audit2.snapshot())
+	}
+}

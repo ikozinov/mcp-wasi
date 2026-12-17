@@ -37,6 +37,7 @@ const (
 	MWOriginDeny             = "deny"
 	MWOriginApprovalRequired = "approval_required"
 	MWOriginApprovalRejected = "approval_rejected"
+	MWOriginApprovalPending  = "approval_pending"
 	MWOriginMWError          = "mw_error"
 )
 

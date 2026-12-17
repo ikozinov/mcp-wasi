@@ -13,24 +13,84 @@ import (
 	"github.com/ikozinov/mcp-wasi/pkg/abi"
 )
 
+// ApprovalMode specifies the decision outcome returned by an ApprovalHandler or ApprovalGrant.
+type ApprovalMode string
+
+const (
+	ApprovalModeApprove ApprovalMode = "approve"
+	ApprovalModeReject  ApprovalMode = "reject"
+	ApprovalModeDefer   ApprovalMode = "defer"
+	ApprovalModeDryRun  ApprovalMode = "dry_run"
+)
+
 // ApprovalRequest describes an intercepted tool call or middleware failure requiring approval.
 type ApprovalRequest struct {
-	CallID     string
-	SessionID  string
-	InstanceID string
-	ModuleID   string
-	Tool       string
-	RawTool    string
-	Reason     string
-	Approval   *abi.MWApprovalContext
-	Meta       abi.MWCallMeta
+	CallID          string
+	SessionID       string
+	InstanceID      string
+	ModuleID        string
+	Tool            string
+	RawTool         string
+	Reason          string
+	Args            json.RawMessage
+	StepFingerprint string
+	Approval        *abi.MWApprovalContext
+	Meta            abi.MWCallMeta
 }
 
 // ApprovalDecision is returned by an ApprovalHandler.
 type ApprovalDecision struct {
-	Approved bool
-	Code     string // e.g. "APPROVAL_REQUIRED" or "APPROVAL_REJECTED"
-	Message  string
+	Approved   bool         // legacy compatibility: Mode=="" && Approved => ApprovalModeApprove
+	Mode       ApprovalMode // preferred over Approved when non-empty
+	Code       string       // e.g. "APPROVAL_REQUIRED", "APPROVAL_REJECTED", "APPROVAL_PENDING"
+	Message    string
+	ApprovedBy string
+}
+
+// EffectiveMode resolves the normalized ApprovalMode for d, preserving legacy Approved bool semantics.
+func (d ApprovalDecision) EffectiveMode() ApprovalMode {
+	if d.Mode != "" {
+		return d.Mode
+	}
+	if d.Approved {
+		return ApprovalModeApprove
+	}
+	return ApprovalModeReject
+}
+
+// PendingApproval is a restart-safe checkpoint returned when an ApprovalHandler
+// defers decision via ApprovalModeDefer.
+type PendingApproval struct {
+	CallID             string                 `json:"call_id"`
+	SessionID          string                 `json:"session_id,omitempty"`
+	ModuleID           string                 `json:"module_id"`
+	Tool               string                 `json:"tool"`
+	RawTool            string                 `json:"raw_tool"`
+	StepInstanceID     string                 `json:"step_instance_id"`
+	StepFingerprint    string                 `json:"step_fingerprint"`
+	CanonicalArgs      json.RawMessage        `json:"canonical_args"`
+	PendingMutatedArgs json.RawMessage        `json:"pending_mutated_args,omitempty"`
+	ArgsSHA256         string                 `json:"args_sha256"`
+	Reason             string                 `json:"reason,omitempty"`
+	Approval           *abi.MWApprovalContext `json:"approval,omitempty"`
+	Meta               abi.MWCallMeta         `json:"meta"`
+}
+
+// ApprovalGrant resumes a deferred HITL call with cryptographic binding to the
+// exact tool, canonical arguments, and middleware step fingerprint.
+type ApprovalGrant struct {
+	StepInstanceID  string       `json:"step_instance_id"`
+	StepFingerprint string       `json:"step_fingerprint"`
+	Tool            string       `json:"tool"`
+	ArgsSHA256      string       `json:"args_sha256"`
+	Mode            ApprovalMode `json:"mode"`
+	ApprovedBy      string       `json:"approved_by,omitempty"`
+}
+
+// ArgsSHA256 returns the lowercase hex SHA-256 digest of CanonicalJSON(raw).
+func ArgsSHA256(raw json.RawMessage) string {
+	sum := sha256.Sum256(CanonicalJSON(raw))
+	return hex.EncodeToString(sum[:])
 }
 
 // ApprovalHandler decides whether a gated tool call may proceed (HITL / policy hook).

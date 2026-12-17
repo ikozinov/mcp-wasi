@@ -3,6 +3,7 @@ package middleware
 import (
 	"bytes"
 	"context"
+	"crypto/subtle"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -39,15 +40,18 @@ type CallRequest struct {
 	Tags            []string
 	Args            json.RawMessage
 	Meta            abi.MWCallMeta
+	ApprovalGrant   *pkgmw.ApprovalGrant
+	DryRun          bool
 }
 
 // CallResult is returned by Engine.ExecuteCall.
 type CallResult struct {
-	Response      abi.CallToolResponse
-	CallOrigin    string
-	EscalateModel string
-	AuditTags     map[string]string
-	DurationMS    int64
+	Response        abi.CallToolResponse
+	CallOrigin      string
+	EscalateModel   string
+	AuditTags       map[string]string
+	DurationMS      int64
+	PendingApproval *pkgmw.PendingApproval
 }
 
 // EngineConfig configures the middleware Onion Pipeline Engine.
@@ -382,23 +386,26 @@ func withPreCallMiddlewares(ctx context.Context, applied []abi.AppliedMiddleware
 }
 
 type callExecutionState struct {
-	callID         string
-	sid            string
-	store          *StateStore
-	req            CallRequest
-	toolInfo       policy.MatchToolInfo
-	currentArgs    json.RawMessage
-	entered        []pipelineStep
-	appliedPreCall []abi.AppliedMiddleware
-	fingerprints   []pkgmw.StepFingerprint
-	auditTags      map[string]string
-	hints          abi.MWHints
-	hasHints       bool
-	resp           abi.CallToolResponse
-	callOrigin     string
-	durationMS     int64
-	shortCircuit   bool
-	cacheKey       string
+	callID          string
+	sid             string
+	store           *StateStore
+	req             CallRequest
+	toolInfo        policy.MatchToolInfo
+	currentArgs     json.RawMessage
+	entered         []pipelineStep
+	appliedPreCall  []abi.AppliedMiddleware
+	fingerprints    []pkgmw.StepFingerprint
+	auditTags       map[string]string
+	hints           abi.MWHints
+	hasHints        bool
+	resp            abi.CallToolResponse
+	callOrigin      string
+	durationMS      int64
+	shortCircuit    bool
+	cacheKey        string
+	dryRun          bool
+	grantUsed       bool
+	pendingApproval *pkgmw.PendingApproval
 }
 
 // ExecuteCall runs the full Onion Pipeline (pre_call -> cache/tool -> post_call unwind -> hints/audit).
@@ -416,6 +423,7 @@ func (e *Engine) ExecuteCall(ctx context.Context, req CallRequest, invoker ToolI
 		req:         req,
 		currentArgs: pkgmw.CanonicalJSON(req.Args),
 		auditTags:   make(map[string]string),
+		dryRun:      req.DryRun,
 		toolInfo: policy.MatchToolInfo{
 			ExposedName:     req.Tool,
 			RawName:         req.RawTool,
@@ -433,11 +441,12 @@ func (e *Engine) ExecuteCall(ctx context.Context, req CallRequest, invoker ToolI
 	e.applyFinalHintsAndAudit(ctx, st)
 
 	return CallResult{
-		Response:      st.resp,
-		CallOrigin:    st.callOrigin,
-		EscalateModel: st.hints.EscalateModel,
-		AuditTags:     maps.Clone(st.auditTags),
-		DurationMS:    st.durationMS,
+		Response:        st.resp,
+		CallOrigin:      st.callOrigin,
+		EscalateModel:   st.hints.EscalateModel,
+		AuditTags:       maps.Clone(st.auditTags),
+		DurationMS:      st.durationMS,
+		PendingApproval: st.pendingApproval,
 	}
 }
 
@@ -518,21 +527,8 @@ func (e *Engine) handlePreCallError(
 	case policy.FailurePolicyFailOpen:
 		return false
 	case policy.FailurePolicyRequireApproval:
-		dec, appErr := e.approval.RequestApproval(ctx, pkgmw.ApprovalRequest{
-			CallID:     st.callID,
-			SessionID:  st.req.SessionID,
-			InstanceID: step.pol.EffectiveInstanceID,
-			ModuleID:   st.req.ModuleID,
-			Tool:       st.req.Tool,
-			RawTool:    st.req.RawTool,
-			Reason:     fmt.Sprintf("middleware %s failed: %v", step.pol.EffectiveInstanceID, err),
-			Meta:       meta,
-		})
-		if appErr == nil && dec.Approved {
-			return false
-		}
-		st.resp, st.callOrigin = approvalFailureResponse(dec, appErr)
-		return true
+		reason := fmt.Sprintf("middleware %s failed: %v", step.pol.EffectiveInstanceID, err)
+		return e.resolveApprovalGate(ctx, st, step, meta, reason, nil, nil, false)
 	default:
 		msg := fmt.Sprintf("middleware %q failed (fail_closed): %v", step.pol.EffectiveInstanceID, err)
 		st.resp = makeErrorToolResponse(msg)
@@ -576,31 +572,7 @@ func (e *Engine) applyPreCallVerdict(
 		return true
 
 	case abi.MWActionRequireApproval:
-		dec, appErr := e.approval.RequestApproval(ctx, pkgmw.ApprovalRequest{
-			CallID:     st.callID,
-			SessionID:  st.req.SessionID,
-			InstanceID: step.pol.EffectiveInstanceID,
-			ModuleID:   st.req.ModuleID,
-			Tool:       st.req.Tool,
-			RawTool:    st.req.RawTool,
-			Reason:     verdict.Reason,
-			Approval:   verdict.Approval,
-			Meta:       meta,
-		})
-		if appErr == nil && dec.Approved {
-			if len(verdict.MutatedArgs) > 0 {
-				st.currentArgs = pkgmw.CanonicalJSON(verdict.MutatedArgs)
-			}
-			st.entered = append(st.entered, step)
-			st.appliedPreCall = append(st.appliedPreCall, abi.AppliedMiddleware{
-				Name:          step.mw.Name(),
-				InstanceID:    step.pol.EffectiveInstanceID,
-				FailurePolicy: step.pol.EffectiveFailurePolicy,
-			})
-			return false
-		}
-		st.resp, st.callOrigin = approvalFailureResponse(dec, appErr)
-		return true
+		return e.resolveApprovalGate(ctx, st, step, meta, verdict.Reason, verdict.Approval, verdict.MutatedArgs, true)
 
 	default:
 		st.resp = makeErrorToolResponse(fmt.Sprintf("unexpected middleware action %q", verdict.Action))
@@ -609,7 +581,169 @@ func (e *Engine) applyPreCallVerdict(
 	}
 }
 
+func (e *Engine) resolveApprovalGate(
+	ctx context.Context,
+	st *callExecutionState,
+	step pipelineStep,
+	meta abi.MWCallMeta,
+	reason string,
+	approvalCtx *abi.MWApprovalContext,
+	pendingMutatedArgs json.RawMessage,
+	fromVerdict bool,
+) bool {
+	if grant := st.req.ApprovalGrant; grant != nil && !st.grantUsed && step.pol.EffectiveInstanceID == grant.StepInstanceID {
+		return e.consumeApprovalGrant(ctx, st, step, grant, pendingMutatedArgs, fromVerdict)
+	}
+
+	dec, appErr := e.approval.RequestApproval(ctx, pkgmw.ApprovalRequest{
+		CallID:          st.callID,
+		SessionID:       st.req.SessionID,
+		InstanceID:      step.pol.EffectiveInstanceID,
+		ModuleID:        st.req.ModuleID,
+		Tool:            st.req.Tool,
+		RawTool:         st.req.RawTool,
+		Reason:          reason,
+		Args:            slices.Clone(st.currentArgs),
+		StepFingerprint: step.mw.Fingerprint(),
+		Approval:        approvalCtx,
+		Meta:            meta,
+	})
+	if appErr != nil {
+		st.resp, st.callOrigin = approvalFailureResponse(dec, appErr)
+		return true
+	}
+
+	switch dec.EffectiveMode() {
+	case pkgmw.ApprovalModeApprove:
+		recordApprovedBy(st.auditTags, dec.ApprovedBy, pkgmw.ApprovalModeApprove)
+		acceptApprovalStep(st, step, pendingMutatedArgs, fromVerdict)
+		return false
+
+	case pkgmw.ApprovalModeDryRun:
+		st.dryRun = true
+		st.auditTags["dry_run"] = "true"
+		recordApprovedBy(st.auditTags, dec.ApprovedBy, pkgmw.ApprovalModeDryRun)
+		acceptApprovalStep(st, step, pendingMutatedArgs, fromVerdict)
+		return false
+
+	case pkgmw.ApprovalModeDefer:
+		canon := pkgmw.CanonicalJSON(st.currentArgs)
+		st.pendingApproval = &pkgmw.PendingApproval{
+			CallID:             st.callID,
+			SessionID:          st.req.SessionID,
+			ModuleID:           st.req.ModuleID,
+			Tool:               st.req.Tool,
+			RawTool:            st.req.RawTool,
+			StepInstanceID:     step.pol.EffectiveInstanceID,
+			StepFingerprint:    step.mw.Fingerprint(),
+			CanonicalArgs:      canon,
+			PendingMutatedArgs: slices.Clone(pendingMutatedArgs),
+			ArgsSHA256:         pkgmw.ArgsSHA256(canon),
+			Reason:             reason,
+			Approval:           approvalCtx,
+			Meta:               meta,
+		}
+		st.resp = buildPendingApprovalResponse(dec.Message, reason)
+		st.callOrigin = abi.MWOriginApprovalPending
+		return true
+
+	case pkgmw.ApprovalModeReject:
+		st.resp, st.callOrigin = approvalFailureResponse(dec, nil)
+		return true
+
+	default:
+		st.resp, st.callOrigin = approvalFailureResponse(dec, nil)
+		return true
+	}
+}
+
+func (e *Engine) consumeApprovalGrant(
+	ctx context.Context,
+	st *callExecutionState,
+	step pipelineStep,
+	grant *pkgmw.ApprovalGrant,
+	pendingMutatedArgs json.RawMessage,
+	fromVerdict bool,
+) bool {
+	if mismatch := verifyApprovalGrant(st.req.Tool, st.currentArgs, step.mw.Fingerprint(), grant); mismatch != "" {
+		msg := "APPROVAL_GRANT_MISMATCH: " + mismatch
+		e.recordAlert(ctx, st.callID, st.req.SessionID, step.pol.EffectiveInstanceID, st.req.ModuleID, st.req.Tool, st.req.RawTool, msg)
+		st.resp = makeErrorToolResponse(msg)
+		st.callOrigin = abi.MWOriginApprovalRejected
+		return true
+	}
+
+	st.grantUsed = true
+	recordApprovedBy(st.auditTags, grant.ApprovedBy, grant.Mode)
+	if grant.Mode == pkgmw.ApprovalModeDryRun {
+		st.dryRun = true
+		st.auditTags["dry_run"] = "true"
+	}
+	acceptApprovalStep(st, step, pendingMutatedArgs, fromVerdict)
+	return false
+}
+
+func verifyApprovalGrant(tool string, currentArgs json.RawMessage, stepFP string, grant *pkgmw.ApprovalGrant) string {
+	if grant.Tool != tool {
+		return fmt.Sprintf("tool mismatch (grant=%q, actual=%q)", grant.Tool, tool)
+	}
+	if subtle.ConstantTimeCompare([]byte(grant.StepFingerprint), []byte(stepFP)) != 1 {
+		return "middleware step fingerprint mismatch"
+	}
+	actualSHA := pkgmw.ArgsSHA256(currentArgs)
+	if subtle.ConstantTimeCompare([]byte(grant.ArgsSHA256), []byte(actualSHA)) != 1 {
+		return "arguments SHA-256 mismatch"
+	}
+	if grant.Mode != pkgmw.ApprovalModeApprove && grant.Mode != pkgmw.ApprovalModeDryRun {
+		return fmt.Sprintf("unsupported grant mode %q", grant.Mode)
+	}
+	return ""
+}
+
+func recordApprovedBy(auditTags map[string]string, approvedBy string, mode pkgmw.ApprovalMode) {
+	if approvedBy != "" {
+		auditTags["approved_by"] = approvedBy
+	}
+	auditTags["approval_mode"] = string(mode)
+}
+
+func acceptApprovalStep(st *callExecutionState, step pipelineStep, pendingMutatedArgs json.RawMessage, fromVerdict bool) {
+	if !fromVerdict {
+		return
+	}
+	if len(pendingMutatedArgs) > 0 {
+		st.currentArgs = pkgmw.CanonicalJSON(pendingMutatedArgs)
+	}
+	st.entered = append(st.entered, step)
+	st.appliedPreCall = append(st.appliedPreCall, abi.AppliedMiddleware{
+		Name:          step.mw.Name(),
+		InstanceID:    step.pol.EffectiveInstanceID,
+		FailurePolicy: step.pol.EffectiveFailurePolicy,
+	})
+}
+
+func buildPendingApprovalResponse(decMsg, reason string) abi.CallToolResponse {
+	msg := decMsg
+	if msg == "" {
+		if reason != "" {
+			msg = "APPROVAL_PENDING: " + reason
+		} else {
+			msg = "APPROVAL_PENDING: tool execution paused awaiting human approval"
+		}
+	}
+	return abi.CallToolResponse{
+		Content: []abi.ContentBlock{{Type: "text", Text: msg}},
+		IsError: false,
+	}
+}
+
 func (e *Engine) invokeToolOrCache(ctx context.Context, st *callExecutionState, invoker ToolInvoker) {
+	if st.dryRun {
+		st.auditTags["dry_run"] = "true"
+		st.callOrigin = abi.MWOriginRespond
+		st.resp = buildDryRunPlanResponse(st.req.ModuleID, st.req.Tool, st.req.RawTool, st.currentArgs)
+		return
+	}
 	taints := st.store.Taints(st.sid)
 	meta := mergeMetaTaints(st.req.Meta, taints)
 	st.cacheKey = pkgmw.BuildCacheKey(pkgmw.CacheKeyInput{
@@ -715,6 +849,29 @@ func applyPostCallVerdict(st *callExecutionState, step pipelineStep, verdict abi
 }
 
 func (e *Engine) applyFinalHintsAndAudit(ctx context.Context, st *callExecutionState) {
+	if st.pendingApproval != nil {
+		finalTaints := st.store.Taints(st.sid)
+		e.audit.Record(ctx, pkgmw.AuditEvent{
+			EventType:     "approval_pending",
+			CallID:        st.callID,
+			SessionID:     st.req.SessionID,
+			InstanceID:    st.pendingApproval.StepInstanceID,
+			ModuleID:      st.req.ModuleID,
+			Tool:          st.req.Tool,
+			RawTool:       st.req.RawTool,
+			CallOrigin:    abi.MWOriginApprovalPending,
+			DurationMS:    st.durationMS,
+			IsError:       false,
+			TenantID:      st.req.Meta.TenantID,
+			Subject:       st.req.Meta.Subject,
+			ModelTier:     st.req.Meta.ModelTier,
+			Taints:        mergeMetaTaints(st.req.Meta, finalTaints).Taints,
+			EscalateModel: st.hints.EscalateModel,
+			Tags:          st.auditTags,
+		})
+		return
+	}
+
 	if st.hasHints && st.hints.Cacheable != nil && *st.hints.Cacheable &&
 		!st.resp.IsError && st.callOrigin == abi.MWOriginTool && st.cacheKey != "" {
 		e.cache.Set(ctx, st.cacheKey, st.resp, st.hints.TTLSeconds)
@@ -927,6 +1084,26 @@ func buildRespondToolResponse(v abi.MWVerdict) abi.CallToolResponse {
 		Content: content,
 		IsError: isErr,
 		Error:   errMsg,
+	}
+}
+
+func buildDryRunPlanResponse(moduleID, tool, rawTool string, args json.RawMessage) abi.CallToolResponse {
+	plan, _ := json.Marshal(struct {
+		DryRun    bool            `json:"dry_run"`
+		ModuleID  string          `json:"module_id"`
+		Tool      string          `json:"tool"`
+		RawTool   string          `json:"raw_tool"`
+		Arguments json.RawMessage `json:"arguments"`
+	}{
+		DryRun:    true,
+		ModuleID:  moduleID,
+		Tool:      tool,
+		RawTool:   rawTool,
+		Arguments: args,
+	})
+	return abi.CallToolResponse{
+		Content: []abi.ContentBlock{{Type: "text", Text: string(plan)}},
+		IsError: false,
 	}
 }
 

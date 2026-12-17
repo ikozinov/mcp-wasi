@@ -2,7 +2,7 @@
 id: TASK-036
 type: Task
 title: "Embeddable SDK M2 (1/2): Restart-Safe Async HITL (PendingApproval, ApprovalGrant with ArgsSHA256 & DryRun Mode)"
-status: todo
+status: done
 priority: P1
 parent_id: REQ-011
 author: ivk

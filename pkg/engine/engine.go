@@ -72,20 +72,23 @@ type ResourceTemplateDescriptor struct {
 
 // CallRequest represents a transport-agnostic tool invocation against Engine.
 type CallRequest struct {
-	CallID    string
-	SessionID string
-	Tool      string
-	Arguments json.RawMessage
-	Meta      abi.MWCallMeta
+	CallID        string
+	SessionID     string
+	Tool          string
+	Arguments     json.RawMessage
+	Meta          abi.MWCallMeta
+	ApprovalGrant *pkgmw.ApprovalGrant
+	DryRun        bool
 }
 
 // CallResult represents the outcome of Engine.CallTool.
 type CallResult struct {
-	Response      abi.CallToolResponse
-	CallOrigin    string
-	EscalateModel string
-	AuditTags     map[string]string
-	DurationMS    int64
+	Response        abi.CallToolResponse
+	CallOrigin      string
+	EscalateModel   string
+	AuditTags       map[string]string
+	DurationMS      int64
+	PendingApproval *pkgmw.PendingApproval
 }
 
 type managedSlot struct {
@@ -705,6 +708,8 @@ func (e *Engine) CallTool(ctx context.Context, req CallRequest) CallResult {
 		Tags:            slices.Clone(em.tags),
 		Args:            slices.Clone(req.Arguments),
 		Meta:            req.Meta,
+		ApprovalGrant:   req.ApprovalGrant,
+		DryRun:          req.DryRun,
 	}, func(callCtx context.Context, finalArgs json.RawMessage) (abi.CallToolResponse, error) {
 		abiReq := abi.CallToolRequest{
 			Name:               em.rawName,
@@ -719,11 +724,12 @@ func (e *Engine) CallTool(ctx context.Context, req CallRequest) CallResult {
 	})
 
 	return CallResult{
-		Response:      res.Response,
-		CallOrigin:    res.CallOrigin,
-		EscalateModel: res.EscalateModel,
-		AuditTags:     res.AuditTags,
-		DurationMS:    res.DurationMS,
+		Response:        res.Response,
+		CallOrigin:      res.CallOrigin,
+		EscalateModel:   res.EscalateModel,
+		AuditTags:       res.AuditTags,
+		DurationMS:      res.DurationMS,
+		PendingApproval: res.PendingApproval,
 	}
 }
 

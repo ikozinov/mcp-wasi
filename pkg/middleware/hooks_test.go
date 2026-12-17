@@ -91,4 +91,21 @@ func TestPublicMiddlewareHooks(t *testing.T) {
 			t.Fatalf("expected audit log output, got: %s", buf.String())
 		}
 	})
+
+	t.Run("ApprovalDecision EffectiveMode and ArgsSHA256", func(t *testing.T) {
+		if m := (middleware.ApprovalDecision{Approved: true}).EffectiveMode(); m != middleware.ApprovalModeApprove {
+			t.Fatalf("expected legacy Approved=true -> approve, got %q", m)
+		}
+		if m := (middleware.ApprovalDecision{}).EffectiveMode(); m != middleware.ApprovalModeReject {
+			t.Fatalf("expected empty decision -> reject, got %q", m)
+		}
+		if m := (middleware.ApprovalDecision{Approved: true, Mode: middleware.ApprovalModeDefer}).EffectiveMode(); m != middleware.ApprovalModeDefer {
+			t.Fatalf("expected explicit Mode to override Approved, got %q", m)
+		}
+		h1 := middleware.ArgsSHA256(json.RawMessage(`{"b":2,"a":1}`))
+		h2 := middleware.ArgsSHA256(json.RawMessage(`{"a":1,"b":2}`))
+		if h1 == "" || h1 != h2 {
+			t.Fatalf("expected identical canonical ArgsSHA256, got %q vs %q", h1, h2)
+		}
+	})
 }

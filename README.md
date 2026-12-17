@@ -294,3 +294,33 @@ modules:
 - `ListTools` / MCP `tools/list` exposes only `pinned_tools` plus the reserved meta-tools `search_tools` and `call_tool` (whose `description` includes a 1-line summary of authorized deferred modules for the session).
 - `search_tools` runs a zero-dependency Unicode BM25 + exact/glob/prefix search strictly over tools permitted by `REQ-006` scopes and `REQ-007` `filter_tools`, returning full `input_schema` definitions directly.
 - `call_tool` proxies invocations into `Engine.CallTool` with zero security bypass (`kill_switch`, `mw-sqlguard`, `mw-dry-run`, Async HITL `PendingApproval`/`ApprovalGrant`) and blocks recursive meta-tool calls.
+
+### Artifact Spill & File Offload (`filesystem` & `mcp_resource`)
+
+`mcp-wasi` supports a **Zero-FS Hybrid Spill** architecture so the exact same signed `.mcpw` bundles work both as standard MCP servers (`stdio` / `Streamable HTTP`) and inside embedded agent loops (`pkg/engine` + `quickjs-mcpw`), without granting network guests WASI `rw` filesystem mounts:
+
+- **`backend: "none"` (default):** Standard MCP inline responses (`snowflake` Markdown/JSON, `confluence` inline, `jira` `attachment://` resource). No files are written to disk.
+- **`backend: "mcp_resource"` (Streamable HTTP / standard MCP opt-in):** Oversized outputs and guest artifacts are stored in bounded, TTL-scoped, session-isolated memory under `mcpwasi://artifacts/<id>` and retrieved via standard MCP `resources/read` (`Engine.ReadResourceForSession`). Cross-session reads fail closed.
+- **`backend: "filesystem"` (embedded `pkg/engine` + `quickjs-mcpw`):** The host writes scrubbed artifacts atomically (`0600` via `os.Root`) into `host_dir` (`${WORK_DIR}/.artifacts/<session>/<module>/...`), while LLM responses and `CallResult.Artifacts` expose only `guest_prefix` (`/work/.artifacts/...`) — never leaking host OS paths:
+
+```yaml
+defaults:
+  spill:
+    backend: "filesystem"
+    mode: "auto"
+    host_dir: "${WORK_DIR}/.artifacts"
+    guest_prefix: "/work/.artifacts"
+    max_inline_bytes: 16384
+    preview_bytes: 2048
+    max_file_bytes: 33554432
+    max_session_bytes: 134217728
+modules:
+  snowflake:
+    bundle: "./dist/snowflake-mcp.mcpw"
+    spill:
+      tools:
+        execute_query:
+          mode: "always" # emits streaming .jsonl in /work/.artifacts/ + 20-row Markdown preview
+```
+
+When `ArtifactSink` is active, `snowflake-mcp` streams full untruncated rows as `.jsonl` (directly readable via `jsonl.forEach(...)` in `quickjs-mcpw`), `confl-mcp` / `jira-mcp` emit native binary PDF/PNG `Artifact`s without base64 bloat, `gitlab-mcp` offloads raw text/binary files and `.diff`s, and ordinary modules (`hello`, `slack-publisher-mcp`) are auto-spilled transparently by size/policy after DLP scrubbing and `post_call` middleware checks. Non-mandatory (`MustPersist == false`) quota overflows degrade gracefully to a truncated preview with `[spill_warning: ...]`, and `Engine.CleanupSession(sessionID)` removes only that session's `.artifacts/<session>` directory.

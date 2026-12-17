@@ -117,6 +117,11 @@ func (e *Engine) RegisterModule(ctx context.Context, id string, modPol policy.Mo
 	if roOverride {
 		resolvedPol.EffectiveTools.ReadOnlyOverride = true
 	}
+	if e.spillMgr != nil {
+		if spErr := e.spillMgr.registerModule(id, resolvedPol.EffectiveSpill, defs.EffectiveSpill, e.logger); spErr != nil {
+			return fmt.Errorf("register module %q spill: %w", id, spErr)
+		}
+	}
 
 	prefix := effectivePrefix(e.mode, id, resolvedPol.ToolPrefix)
 

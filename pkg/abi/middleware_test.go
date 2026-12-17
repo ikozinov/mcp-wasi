@@ -153,8 +153,18 @@ func TestMiddlewareABIRoundTrip(t *testing.T) {
 			Tags:            []string{"docs"},
 			Args:            json.RawMessage(`{"page_id":"42"}`),
 			Content:         []abi.ContentBlock{{Type: "text", Text: "ok"}},
-			DurationMS:      12,
-			CallOrigin:      abi.MWOriginTool,
+			Artifacts: []abi.MWArtifactMeta{
+				{
+					Name:        "report.pdf",
+					MIMEType:    "application/pdf",
+					Kind:        abi.ArtifactKindBinary,
+					SizeBytes:   8388608,
+					MustPersist: true,
+					Metadata:    map[string]string{"source": "confluence"},
+				},
+			},
+			DurationMS: 12,
+			CallOrigin: abi.MWOriginTool,
 			Meta: abi.MWCallMeta{
 				SessionID: "sess-1",
 				ModelTier: "internal",

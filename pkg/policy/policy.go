@@ -57,6 +57,7 @@ type Defaults struct {
 	IdleTimeout       string                 `yaml:"idle_timeout,omitempty"`
 	Tools             ToolsPolicy            `yaml:"tools"`
 	Middleware        MiddlewareLimitsPolicy `yaml:"middleware,omitempty"`
+	Spill             SpillPolicy            `yaml:"spill,omitempty"`
 
 	CallTimeoutDuration  time.Duration             `yaml:"-"`
 	DrainTimeoutDuration time.Duration             `yaml:"-"`
@@ -64,6 +65,7 @@ type Defaults struct {
 	IdleTimeoutDuration  time.Duration             `yaml:"-"`
 	EffectiveTools       EffectiveToolsPolicy      `yaml:"-"`
 	EffectiveMiddleware  EffectiveMiddlewareLimits `yaml:"-"`
+	EffectiveSpill       EffectiveSpillPolicy      `yaml:"-"`
 }
 
 // ModulePolicy defines the security sandbox and bindings for a single module slot.
@@ -80,9 +82,11 @@ type ModulePolicy struct {
 	FS           FSPolicy              `yaml:"fs"`
 	Tools        ToolsPolicy           `yaml:"tools"`
 	Limits       ModuleLimits          `yaml:"limits"`
+	Spill        SpillPolicy           `yaml:"spill,omitempty"`
 
 	EffectiveLimits EffectiveLimits      `yaml:"-"`
 	EffectiveTools  EffectiveToolsPolicy `yaml:"-"`
+	EffectiveSpill  EffectiveSpillPolicy `yaml:"-"`
 }
 
 // ToolsPolicy configures scope-based and name-based tool access control.
@@ -235,11 +239,11 @@ func parseWithOptions(data []byte, baseDir string, opts LoadOptions) (*Policy, e
 	if err := resolveDiscoveryPolicy(&p.Discovery); err != nil {
 		return nil, err
 	}
-	if err := resolveDefaults(&p.Defaults); err != nil {
+	homeDir, _ := os.UserHomeDir()
+	if err := resolveDefaults(&p.Defaults, baseDir, homeDir, opts); err != nil {
 		return nil, err
 	}
 
-	homeDir, _ := os.UserHomeDir()
 	for id, mod := range p.Modules {
 		resolvedMod, modErr := resolveAndValidateModule(id, mod, p.Defaults, baseDir, homeDir, opts)
 		if modErr != nil {
@@ -256,13 +260,36 @@ func parseWithOptions(data []byte, baseDir string, opts LoadOptions) (*Policy, e
 	return &p, nil
 }
 
-func resolveDefaults(d *Defaults) error {
+func resolveDefaults(d *Defaults, baseDir, homeDir string, opts LoadOptions) error {
 	if d.MaxMemoryMB == 0 {
 		d.MaxMemoryMB = defaultMaxMemoryMB
 	}
 	if d.MaxHTTPResponseMB == 0 {
 		d.MaxHTTPResponseMB = defaultMaxHTTPResponseMB
 	}
+	if err := resolveDefaultDurationsAndModes(d); err != nil {
+		return err
+	}
+	effTools, err := resolveDefaultToolsPolicy(d.Tools)
+	if err != nil {
+		return err
+	}
+	d.EffectiveTools = effTools
+	effMW, err := resolveMiddlewareLimits("defaults.middleware", d.Middleware, DefaultEffectiveMiddlewareLimits())
+	if err != nil {
+		return err
+	}
+	d.EffectiveMiddleware = effMW
+	spillPol, effSpill, err := resolveDefaultSpillPolicy(d.Spill, baseDir, homeDir, opts)
+	if err != nil {
+		return err
+	}
+	d.Spill = spillPol
+	d.EffectiveSpill = effSpill
+	return nil
+}
+
+func resolveDefaultDurationsAndModes(d *Defaults) error {
 	var err error
 	d.CallTimeoutDuration = defaultCallTimeout
 	if strings.TrimSpace(d.CallTimeout) != "" {
@@ -292,16 +319,6 @@ func resolveDefaults(d *Defaults) error {
 			return fmt.Errorf("invalid defaults.idle_timeout %q", d.IdleTimeout)
 		}
 	}
-	effTools, err := resolveDefaultToolsPolicy(d.Tools)
-	if err != nil {
-		return err
-	}
-	d.EffectiveTools = effTools
-	effMW, err := resolveMiddlewareLimits("defaults.middleware", d.Middleware, DefaultEffectiveMiddlewareLimits())
-	if err != nil {
-		return err
-	}
-	d.EffectiveMiddleware = effMW
 	return nil
 }
 
@@ -346,6 +363,13 @@ func resolveAndValidateModule(
 		return mod, err
 	}
 	mod.EffectiveTools = effTools
+
+	spillPol, effSpill, err := resolveModuleSpillPolicy(id, mod.Spill, defs.EffectiveSpill, baseDir, homeDir, opts)
+	if err != nil {
+		return mod, err
+	}
+	mod.Spill = spillPol
+	mod.EffectiveSpill = effSpill
 	return mod, nil
 }
 

@@ -18,6 +18,7 @@ import (
 	"github.com/tetratelabs/wazero/api"
 	"github.com/tetratelabs/wazero/imports/wasi_snapshot_preview1"
 
+	"github.com/ikozinov/mcp-wasi/internal/dlp"
 	"github.com/ikozinov/mcp-wasi/pkg/abi"
 )
 
@@ -507,9 +508,15 @@ func (m *Module) Init(ctx context.Context, req abi.InitRequest) (abi.InitRespons
 
 	cp := make(map[string]string, len(req.Config))
 	maps.Copy(cp, req.Config)
+	var savedCaps *abi.HostCapabilities
+	if req.HostCapabilities != nil {
+		c := *req.HostCapabilities
+		savedCaps = &c
+	}
 	m.savedReq = abi.InitRequest{
-		Config:        cp,
-		GrantedScopes: slices.Clone(req.GrantedScopes),
+		Config:           cp,
+		GrantedScopes:    slices.Clone(req.GrantedScopes),
+		HostCapabilities: savedCaps,
 	}
 	m.hasInit = true
 	return resp, nil
@@ -537,18 +544,10 @@ func (m *Module) CallTool(ctx context.Context, req abi.CallToolRequest) (abi.Cal
 }
 
 func (m *Module) scrubToolResponse(resp *abi.CallToolResponse) {
-	scrub := m.cfg.Handlers.Scrub
-	if scrub == nil {
+	if m.cfg.Handlers.Scrub == nil {
 		return
 	}
-	if resp.Error != "" {
-		resp.Error = scrub(resp.Error)
-	}
-	for i := range resp.Content {
-		if resp.Content[i].Text != "" {
-			resp.Content[i].Text = scrub(resp.Content[i].Text)
-		}
-	}
+	dlp.ScrubCallToolResponse(resp, m.cfg.Handlers.Scrub)
 }
 
 // ReadResource reads a resource matching a guest resource template.

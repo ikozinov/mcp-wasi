@@ -352,14 +352,25 @@ func (cs *ConflServer) confluenceDownloadAttachment(req guest.CallRequest) guest
 	if mimeType == "" {
 		mimeType = "application/octet-stream"
 	}
-	return jsonToolResult(map[string]any{
-		"success":        true,
-		"attachment_id":  attachmentID,
-		"filename":       filename,
-		"mime_type":      mimeType,
-		"file_size":      len(data),
-		"content_base64": base64.StdEncoding.EncodeToString(data),
+	payload := map[string]any{
+		"success":       true,
+		"attachment_id": attachmentID,
+		"filename":      filename,
+		"mime_type":     mimeType,
+		"file_size":     len(data),
+	}
+	if !req.SupportsArtifactSink() {
+		payload["content_base64"] = base64.StdEncoding.EncodeToString(data)
+		return jsonToolResult(payload)
+	}
+	metaJSON, mErr := toJSONResult(payload)
+	if mErr != nil {
+		return guest.ErrorResult(mErr.Error())
+	}
+	art := guest.BinaryArtifact(filename, mimeType, data, map[string]string{
+		"attachment_id": attachmentID,
 	})
+	return guest.TextResultWithArtifacts(metaJSON, art)
 }
 
 func (cs *ConflServer) confluenceDownloadContentAttachments(req guest.CallRequest) guest.CallToolResponse {
@@ -384,40 +395,54 @@ func (cs *ConflServer) downloadContentAttachmentsFiltered(req guest.CallRequest,
 
 	downloaded := make([]map[string]any, 0)
 	skipped := make([]map[string]any, 0)
+	var artifacts []guest.Artifact
 
 	for _, item := range nestedSlice(raw, "results") {
 		att, okAtt := item.(map[string]any)
 		if !okAtt || (imagesOnly && !isImageAttachment(att)) {
 			continue
 		}
-		entry, skipEntry := cs.downloadOneContentAttachment(contentID, att, imagesOnly)
+		entry, art, skipEntry := cs.downloadOneContentAttachment(contentID, att, imagesOnly, req.SupportsArtifactSink())
 		if skipEntry != nil {
 			skipped = append(skipped, skipEntry)
 			continue
 		}
 		downloaded = append(downloaded, entry)
+		if art != nil {
+			artifacts = append(artifacts, *art)
+		}
 	}
 
 	listKey := "downloaded"
 	if imagesOnly {
 		listKey = "images"
 	}
-	return jsonToolResult(map[string]any{
+	metaJSON, mErr := toJSONResult(map[string]any{
 		"success":    true,
 		"content_id": contentID,
 		listKey:      downloaded,
 		"skipped":    skipped,
 		"count":      len(downloaded),
 	})
+	if mErr != nil {
+		return guest.ErrorResult(mErr.Error())
+	}
+	if !req.SupportsArtifactSink() || len(artifacts) == 0 {
+		return guest.TextResult(metaJSON)
+	}
+	return guest.TextResultWithArtifacts(metaJSON, artifacts...)
 }
 
 func (cs *ConflServer) downloadOneContentAttachment(
 	contentID string,
 	att map[string]any,
-	imagesOnly bool,
-) (entry, skip map[string]any) {
+	imagesOnly, artifactSink bool,
+) (entry map[string]any, art *guest.Artifact, skip map[string]any) {
 	id := asString(att["id"])
 	filename := asString(att["title"])
+	if filename == "" {
+		filename = id
+	}
 	fileSize := 0
 	if ext := nestedMap(att, "extensions"); ext != nil {
 		fileSize = argIntFromMap(ext, "fileSize", 0)
@@ -431,19 +456,38 @@ func (cs *ConflServer) downloadOneContentAttachment(
 		if !imagesOnly {
 			skipOut["file_size"] = fileSize
 		}
-		return nil, skipOut
+		return nil, nil, skipOut
 	}
 	if nestedString(att, "container", "id") == "" {
 		att["container"] = map[string]any{"id": contentID}
 	}
 	data, contentType, err := cs.downloadAttachmentData(att)
 	if err != nil {
-		return nil, map[string]any{
+		return nil, nil, map[string]any{
 			"attachment_id": id,
 			"filename":      filename,
 			"reason":        err.Error(),
 		}
 	}
+	mimeType := resolveContentAttachmentMIME(att, contentType, filename, imagesOnly)
+	entry = map[string]any{
+		"attachment_id": id,
+		"filename":      filename,
+		"mime_type":     mimeType,
+		"file_size":     len(data),
+	}
+	if !artifactSink {
+		entry["content_base64"] = base64.StdEncoding.EncodeToString(data)
+		return entry, nil, nil
+	}
+	binArt := guest.BinaryArtifact(filename, mimeType, data, map[string]string{
+		"attachment_id": id,
+		"content_id":    contentID,
+	})
+	return entry, &binArt, nil
+}
+
+func resolveContentAttachmentMIME(att map[string]any, contentType, filename string, imagesOnly bool) string {
 	mimeType := nestedString(att, "extensions", "mediaType")
 	if mimeType == "" || (imagesOnly && mimeType == "application/octet-stream") {
 		mimeType = contentType
@@ -451,13 +495,10 @@ func (cs *ConflServer) downloadOneContentAttachment(
 	if imagesOnly && mimeType == "" {
 		mimeType = "image/" + strings.TrimPrefix(filepath.Ext(filename), ".")
 	}
-	return map[string]any{
-		"attachment_id":  id,
-		"filename":       filename,
-		"mime_type":      mimeType,
-		"file_size":      len(data),
-		"content_base64": base64.StdEncoding.EncodeToString(data),
-	}, nil
+	if mimeType == "" {
+		mimeType = "application/octet-stream"
+	}
+	return mimeType
 }
 
 func (cs *ConflServer) confluenceDeleteAttachment(req guest.CallRequest) guest.CallToolResponse {

@@ -9,7 +9,10 @@ import (
 	"unicode/utf8"
 )
 
-const maxMarkdownCellRunes = 4096
+const (
+	maxMarkdownCellRunes = 4096
+	defaultPreviewRows   = 20
+)
 
 // ColumnMeta describes a column in a Snowflake SQL REST API v2 ResultSet.
 type ColumnMeta struct {
@@ -239,6 +242,17 @@ func formatResult(res *QueryResult, format string) (string, error) {
 }
 
 func formatMarkdown(res *QueryResult) string {
+	return formatMarkdownRows(res, len(res.Rows))
+}
+
+func formatMarkdownPreview(res *QueryResult, previewRows int) string {
+	if previewRows <= 0 {
+		previewRows = defaultPreviewRows
+	}
+	return formatMarkdownRows(res, previewRows)
+}
+
+func formatMarkdownRows(res *QueryResult, rowLimit int) string {
 	var b strings.Builder
 	fmt.Fprintf(&b, "Statement: %s | Rows: %d of %d (truncated=%t)",
 		res.StatementHandle, len(res.Rows), res.TotalRows, res.Truncated)
@@ -267,7 +281,8 @@ func formatMarkdown(res *QueryResult) string {
 		b.WriteString(" --- |")
 	}
 
-	for _, row := range res.Rows {
+	shown := min(len(res.Rows), rowLimit)
+	for _, row := range res.Rows[:shown] {
 		b.WriteString("\n|")
 		for idx, col := range res.Columns {
 			var raw *string
@@ -279,6 +294,9 @@ func formatMarkdown(res *QueryResult) string {
 			b.WriteString(sanitizeMarkdownCell(text))
 			b.WriteString(" |")
 		}
+	}
+	if shown < len(res.Rows) {
+		fmt.Fprintf(&b, "\n\nShowing first %d of %d rows (full dataset in JSONL artifact).", shown, len(res.Rows))
 	}
 	return b.String()
 }
@@ -334,6 +352,31 @@ func formatJSON(res *QueryResult) (string, error) {
 		return "", fmt.Errorf("marshal json result: %w", err)
 	}
 	return string(raw), nil
+}
+
+// formatJSONL encodes all returned rows as newline-delimited JSON objects without cell truncation.
+func formatJSONL(res *QueryResult) (string, error) {
+	colNames := dedupeColumnNames(res.Columns)
+	var b strings.Builder
+	obj := make(map[string]any, len(colNames))
+	for _, row := range res.Rows {
+		clear(obj)
+		for idx, name := range colNames {
+			var raw *string
+			if idx < len(row) {
+				raw = row[idx]
+			}
+			_, jsonVal := decodeCell(raw, res.Columns[idx])
+			obj[name] = jsonVal
+		}
+		line, err := json.Marshal(obj)
+		if err != nil {
+			return "", fmt.Errorf("marshal jsonl row: %w", err)
+		}
+		b.Write(line)
+		b.WriteByte('\n')
+	}
+	return b.String(), nil
 }
 
 func dedupeColumnNames(cols []ColumnMeta) []string {

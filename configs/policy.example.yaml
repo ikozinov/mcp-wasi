@@ -26,6 +26,17 @@ defaults:
   max_http_response_mb: 32
   tools:
     mode: "ro" # "ro" (default) | "rw" | "full"
+  # Artifact Spill & File Offload (REQ-013 / ADR-012):
+  # spill:
+  #   backend: "none"                    # "none" (default) | "mcp_resource" | "filesystem"
+  #   mode: "auto"                       # "auto" (default) | "always" | "never"
+  #   host_dir: "${WORK_DIR}/.artifacts" # required when backend == "filesystem"
+  #   guest_prefix: "/work/.artifacts"   # POSIX path shown to LLM (never leaks host_dir)
+  #   max_inline_bytes: 16384
+  #   preview_bytes: 2048
+  #   max_file_bytes: 33554432
+  #   max_session_bytes: 134217728
+  #   resource_ttl: "15m"                # used by backend == "mcp_resource"
 
 modules:
   hello:
@@ -167,6 +178,13 @@ modules:
       max_memory_mb: 128
       call_timeout: "90s"
       max_http_response_mb: 32
+    # Optional per-module / per-tool spill override (REQ-013):
+    # spill:
+    #   mode: "auto"
+    #   tools:
+    #     execute_query:
+    #       mode: "always"
+    #       max_inline_bytes: 8192
 
   gitlab:
     bundle: "../dist/gitlab-mcp.mcpw"

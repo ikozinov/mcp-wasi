@@ -169,7 +169,7 @@ func (a *snowflakeApp) handleExecuteQuery(req guest.CallRequest) guest.CallToolR
 	db, _ := req.String("database")
 	schema, _ := req.String("schema")
 	format, _ := req.String("format")
-	maxRows := req.Int("max_rows", a.cfg.MaxRows)
+	maxRows := a.resolveMaxRows(req)
 
 	res, err := a.client.Execute(context.Background(), ExecuteRequest{
 		SQL:      sql,
@@ -180,11 +180,7 @@ func (a *snowflakeApp) handleExecuteQuery(req guest.CallRequest) guest.CallToolR
 	if err != nil {
 		return guest.ErrorResult(err.Error())
 	}
-	out, err := formatResult(res, format)
-	if err != nil {
-		return guest.ErrorResult(err.Error())
-	}
-	return guest.TextResult(out)
+	return formatSnowflakeToolResponse(req, "execute_query", res, format)
 }
 
 func (a *snowflakeApp) handleListDatabases(req guest.CallRequest) guest.CallToolResponse {
@@ -199,7 +195,7 @@ func (a *snowflakeApp) handleListDatabases(req guest.CallRequest) guest.CallTool
 		}
 		sql += " LIKE " + lit
 	}
-	return a.runProjectedQuery(sql, "", "", req.Int("max_rows", a.cfg.MaxRows), reqString(req, "format"), databasesProjectedCols)
+	return a.runProjectedQuery(req, "list_databases", sql, "", "", a.resolveMaxRows(req), reqString(req, "format"), databasesProjectedCols)
 }
 
 func (a *snowflakeApp) handleListSchemas(req guest.CallRequest) guest.CallToolResponse {
@@ -226,7 +222,7 @@ func (a *snowflakeApp) handleListSchemas(req guest.CallRequest) guest.CallToolRe
 		b.WriteString(" IN DATABASE ")
 		b.WriteString(quotedDB)
 	}
-	return a.runProjectedQuery(b.String(), "", "", req.Int("max_rows", a.cfg.MaxRows), reqString(req, "format"), schemasProjectedCols)
+	return a.runProjectedQuery(req, "list_schemas", b.String(), "", "", a.resolveMaxRows(req), reqString(req, "format"), schemasProjectedCols)
 }
 
 func (a *snowflakeApp) handleListTables(req guest.CallRequest) guest.CallToolResponse {
@@ -257,7 +253,7 @@ func (a *snowflakeApp) handleListTables(req guest.CallRequest) guest.CallToolRes
 	}
 	b.WriteString(scopeClause)
 
-	return a.runProjectedQuery(b.String(), "", "", req.Int("max_rows", a.cfg.MaxRows), reqString(req, "format"), tablesProjectedCols)
+	return a.runProjectedQuery(req, "list_tables", b.String(), "", "", a.resolveMaxRows(req), reqString(req, "format"), tablesProjectedCols)
 }
 
 func buildScopeClause(db, schema string) (string, error) {
@@ -305,11 +301,21 @@ func (a *snowflakeApp) handleDescribeTable(req guest.CallRequest) guest.CallTool
 		return guest.ErrorResult(err.Error())
 	}
 	sql := "DESCRIBE TABLE " + fqn
-	return a.runProjectedQuery(sql, db, schema, maxMaxRows, reqString(req, "format"), describeProjectedCols)
+	return a.runProjectedQuery(req, "describe_table", sql, db, schema, maxMaxRows, reqString(req, "format"), describeProjectedCols)
+}
+
+func (a *snowflakeApp) resolveMaxRows(req guest.CallRequest) int {
+	requested := req.Int("max_rows", a.cfg.MaxRows)
+	limit := maxMaxRows
+	if !req.SupportsArtifactSink() {
+		limit = max(standardMaxMaxRows, a.cfg.MaxRows)
+	}
+	return clampPositiveInt(requested, a.cfg.MaxRows, limit)
 }
 
 func (a *snowflakeApp) runProjectedQuery(
-	sql, db, schema string,
+	req guest.CallRequest,
+	toolName, sql, db, schema string,
 	maxRows int,
 	format string,
 	preferredCols []string,
@@ -324,11 +330,43 @@ func (a *snowflakeApp) runProjectedQuery(
 		return guest.ErrorResult(err.Error())
 	}
 	projected := projectColumns(res, preferredCols)
-	out, err := formatResult(projected, format)
+	return formatSnowflakeToolResponse(req, toolName, projected, format)
+}
+
+func formatSnowflakeToolResponse(
+	req guest.CallRequest,
+	toolName string,
+	res *QueryResult,
+	format string,
+) guest.CallToolResponse {
+	switch strings.ToLower(strings.TrimSpace(format)) {
+	case "", "markdown", "json":
+	default:
+		return guest.ErrorResult(fmt.Sprintf("unsupported format %q (expected \"markdown\" or \"json\")", format))
+	}
+
+	if !req.SupportsArtifactSink() {
+		out, err := formatResult(res, format)
+		if err != nil {
+			return guest.ErrorResult(err.Error())
+		}
+		return guest.TextResult(out)
+	}
+
+	jsonlText, err := formatJSONL(res)
 	if err != nil {
 		return guest.ErrorResult(err.Error())
 	}
-	return guest.TextResult(out)
+	preview := formatMarkdownPreview(res, defaultPreviewRows)
+	meta := map[string]string{
+		"statement_handle": res.StatementHandle,
+		"columns":          strings.Join(dedupeColumnNames(res.Columns), ","),
+		"returned_rows":    strconv.Itoa(len(res.Rows)),
+		"total_rows":       strconv.FormatInt(res.TotalRows, 10),
+		"truncated":        strconv.FormatBool(res.Truncated),
+	}
+	art := guest.DataArtifact(toolName+".jsonl", "application/x-ndjson", jsonlText, meta)
+	return guest.TextResultWithArtifacts(preview, art)
 }
 
 func reqString(req guest.CallRequest, key string) string {

@@ -271,6 +271,23 @@ func (js *JiraServer) downloadAttachment(req guest.CallRequest) guest.CallToolRe
 		filename = attachmentID
 	}
 
+	if req.SupportsArtifactSink() {
+		text, jErr := toJSONResult(map[string]any{
+			"success":       true,
+			"attachment_id": meta.ID.String(),
+			"filename":      filename,
+			"mime_type":     mimeType,
+			"file_size":     len(data),
+		})
+		if jErr != nil {
+			return guest.ErrorResult(jErr.Error())
+		}
+		art := guest.BinaryArtifact(filename, mimeType, data, map[string]string{
+			"attachment_id": meta.ID.String(),
+		})
+		return guest.TextResultWithArtifacts(text, art)
+	}
+
 	token, expiresAt := js.attachments.put(data, filename, mimeType)
 	text, err := toJSONResult(map[string]any{
 		"success":       true,

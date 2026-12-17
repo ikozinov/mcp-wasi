@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
 	"slices"
 	"strconv"
 	"strings"
@@ -21,16 +22,28 @@ const (
 	LogError = abi.LogError
 )
 
+// ArtifactKind constants re-exported from pkg/abi.
+const (
+	ArtifactKindData   = abi.ArtifactKindData
+	ArtifactKindText   = abi.ArtifactKindText
+	ArtifactKindBinary = abi.ArtifactKindBinary
+)
+
 // Re-exported ABI types so guest modules only need to import sdk/guest.
 type (
 	ToolSpec             = abi.ToolSpec
 	ToolAnnotations      = abi.ToolAnnotations
 	ResourceTemplateSpec = abi.ResourceTemplateSpec
+	InitRequest          = abi.InitRequest
+	CallToolRequest      = abi.CallToolRequest
 	CallToolResponse     = abi.CallToolResponse
+	ReadResourceRequest  = abi.ReadResourceRequest
 	ResourceContent      = abi.ResourceContent
 	HTTPRequest          = abi.HTTPRequest
 	HTTPResponse         = abi.HTTPResponse
 	AppliedMiddleware    = abi.AppliedMiddleware
+	HostCapabilities     = abi.HostCapabilities
+	Artifact             = abi.Artifact
 )
 
 // ToolHandler handles a single tool invocation.
@@ -48,7 +61,19 @@ type CallRequest struct {
 	Raw                json.RawMessage
 	GrantedScopes      []string
 	PreCallMiddlewares []AppliedMiddleware
+	HostCapabilities   abi.HostCapabilities
 	args               map[string]any
+}
+
+// SupportsArtifactSink reports whether the host accepts structured/binary Artifacts
+// for spill offloading in this invocation.
+func (r *CallRequest) SupportsArtifactSink() bool {
+	return r.HostCapabilities.ArtifactSink
+}
+
+// MaxInlineBytes returns the host's configured inline byte threshold (0 if unspecified).
+func (r *CallRequest) MaxInlineBytes() int {
+	return r.HostCapabilities.MaxInlineBytes
 }
 
 // HasScope reports whether scope was granted by the host for this tool call.
@@ -213,6 +238,59 @@ func TextResult(text string) abi.CallToolResponse {
 	}
 }
 
+// DataArtifact constructs a structured machine-readable Artifact (e.g., JSONL, JSON, CSV).
+func DataArtifact(name, mimeType, text string, meta map[string]string) abi.Artifact {
+	return abi.Artifact{
+		Name:     name,
+		MIMEType: mimeType,
+		Kind:     ArtifactKindData,
+		Text:     text,
+		Metadata: cloneStringMap(meta),
+	}
+}
+
+// TextArtifact constructs a UTF-8 text Artifact (e.g., Markdown, diff, source code).
+func TextArtifact(name, mimeType, text string, meta map[string]string) abi.Artifact {
+	return abi.Artifact{
+		Name:     name,
+		MIMEType: mimeType,
+		Kind:     ArtifactKindText,
+		Text:     text,
+		Metadata: cloneStringMap(meta),
+	}
+}
+
+// BinaryArtifact constructs a binary Artifact encoded as base64 with MustPersist=true.
+func BinaryArtifact(name, mimeType string, data []byte, meta map[string]string) abi.Artifact {
+	return abi.Artifact{
+		Name:        name,
+		MIMEType:    mimeType,
+		Kind:        ArtifactKindBinary,
+		DataBase64:  base64.StdEncoding.EncodeToString(data),
+		MustPersist: true,
+		Metadata:    cloneStringMap(meta),
+	}
+}
+
+// TextResultWithArtifacts creates a CallToolResponse with compact preview text and artifacts.
+func TextResultWithArtifacts(text string, artifacts ...abi.Artifact) abi.CallToolResponse {
+	var content []abi.ContentBlock
+	if text != "" {
+		content = []abi.ContentBlock{{Type: "text", Text: text}}
+	}
+	return abi.CallToolResponse{
+		Content:   content,
+		Artifacts: slices.Clone(artifacts),
+	}
+}
+
+func cloneStringMap(in map[string]string) map[string]string {
+	if len(in) == 0 {
+		return nil
+	}
+	return maps.Clone(in)
+}
+
 // ImageResult creates a successful base64 image CallToolResponse.
 func ImageResult(data []byte, mimeType string) abi.CallToolResponse {
 	return abi.CallToolResponse{
@@ -351,6 +429,7 @@ type Server struct {
 	resourceTemplates []registeredResourceTemplate
 	mu                sync.RWMutex
 	grantedScopes     []string
+	hostCaps          abi.HostCapabilities
 }
 
 // NewServer creates a new guest Server instance.
@@ -420,10 +499,22 @@ func (s *Server) HasScope(scope string) bool {
 	return slices.Contains(s.grantedScopes, scope)
 }
 
-// Init stores granted scopes and executes the registered OnInit callback.
+// HostCapabilities returns the host capabilities advertised during mcp_init.
+func (s *Server) HostCapabilities() abi.HostCapabilities {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return s.hostCaps
+}
+
+// Init stores granted scopes, host capabilities, and executes the registered OnInit callback.
 func (s *Server) Init(req abi.InitRequest) abi.InitResponse {
 	s.mu.Lock()
 	s.grantedScopes = slices.Clone(req.GrantedScopes)
+	if req.HostCapabilities != nil {
+		s.hostCaps = *req.HostCapabilities
+	} else {
+		s.hostCaps = abi.HostCapabilities{}
+	}
 	s.mu.Unlock()
 
 	if s.initHandler != nil {
@@ -444,11 +535,16 @@ func (s *Server) CallTool(req abi.CallToolRequest) abi.CallToolResponse {
 	if len(granted) == 0 {
 		granted = s.GrantedScopes()
 	}
+	caps := s.HostCapabilities()
+	if req.HostCapabilities != nil {
+		caps = *req.HostCapabilities
+	}
 	return s.tools[idx].handler(CallRequest{
 		Name:               req.Name,
 		Raw:                req.Arguments,
 		GrantedScopes:      granted,
 		PreCallMiddlewares: slices.Clone(req.PreCallMiddlewares),
+		HostCapabilities:   caps,
 	})
 }
 

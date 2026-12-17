@@ -778,3 +778,115 @@ modules:
 		t.Fatalf("call_tool failed: res=%+v err=%v", callRes, err)
 	}
 }
+
+func TestMCPHostStreamableHTTPResourceSpillIsolation(t *testing.T) {
+	ctx := t.Context()
+	dir := t.TempDir()
+	keys := testutil.GenerateTestKeys(t, dir, "dev")
+
+	helloBundle := filepath.Join(dir, "hello.mcpw")
+	testutil.PackBundleFile(t, fixturePath("hello.wasm"), helloV1Man, keys, helloBundle)
+
+	polYAML := fmt.Sprintf(`version: "1"
+trusted_keys:
+  dev:
+    algorithm: ed25519
+    public_key_file: %q
+defaults:
+  spill:
+    backend: "mcp_resource"
+    mode: "always"
+    max_inline_bytes: 256
+modules:
+  hello:
+    bundle: %q
+`, keys.PubPem, helloBundle)
+
+	pol, err := policy.Parse([]byte(polYAML), dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	host, err := mcphost.NewHost(ctx, mcphost.Config{Mode: mcphost.ModeGateway, Policy: pol})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = host.Close(ctx) }()
+
+	httpSrv := httptest.NewServer(host.HTTPHandler("/mcp"))
+	defer httpSrv.Close()
+
+	newClient := func() *client.Client {
+		c, cErr := client.NewStreamableHttpClient(httpSrv.URL + "/mcp")
+		if cErr != nil {
+			t.Fatal(cErr)
+		}
+		if sErr := c.Start(ctx); sErr != nil {
+			t.Fatal(sErr)
+		}
+		if _, iErr := c.Initialize(ctx, mcp.InitializeRequest{
+			Params: mcp.InitializeParams{ProtocolVersion: mcp.LATEST_PROTOCOL_VERSION, ClientInfo: mcp.Implementation{Name: "t", Version: "1"}},
+		}); iErr != nil {
+			t.Fatal(iErr)
+		}
+		return c
+	}
+
+	c1 := newClient()
+	defer c1.Close()
+	c2 := newClient()
+	defer c2.Close()
+
+	// Verify resource template is advertised.
+	tmpls, err := c1.ListResourceTemplates(ctx, mcp.ListResourceTemplatesRequest{})
+	if err != nil {
+		t.Fatalf("ListResourceTemplates: %v", err)
+	}
+	foundTemplate := false
+	for _, tmpl := range tmpls.ResourceTemplates {
+		if tmpl.URITemplate != nil && strings.Contains(tmpl.URITemplate.Raw(), "mcpwasi://artifacts/") {
+			foundTemplate = true
+		}
+	}
+	if !foundTemplate {
+		t.Fatalf("expected mcpwasi://artifacts/{artifact_id} template, got: %+v", tmpls.ResourceTemplates)
+	}
+
+	callRes, err := c1.CallTool(ctx, mcp.CallToolRequest{
+		Params: mcp.CallToolParams{
+			Name:      "hello_hello_world",
+			Arguments: map[string]any{"name": "StreamableSessionA"},
+		},
+	})
+	if err != nil || callRes.IsError || len(callRes.Content) == 0 {
+		t.Fatalf("CallTool failed: res=%+v err=%v", callRes, err)
+	}
+	tc, ok := callRes.Content[0].(mcp.TextContent)
+	if !ok {
+		t.Fatalf("expected TextContent, got %T", callRes.Content[0])
+	}
+	var uri string
+	for line := range strings.SplitSeq(tc.Text, "\n") {
+		if _, after, has := strings.Cut(line, "- uri: "); has {
+			uri = strings.TrimSpace(after)
+			break
+		}
+	}
+	if !strings.HasPrefix(uri, "mcpwasi://artifacts/") {
+		t.Fatalf("expected artifact URI in text %q", tc.Text)
+	}
+
+	// Owner session c1 reads resource successfully.
+	r1, err := c1.ReadResource(ctx, mcp.ReadResourceRequest{Params: mcp.ReadResourceParams{URI: uri}})
+	if err != nil || len(r1.Contents) != 1 {
+		t.Fatalf("session 1 ReadResource failed: res=%+v err=%v", r1, err)
+	}
+	textRes, ok := r1.Contents[0].(mcp.TextResourceContents)
+	if !ok || textRes.Text != "Hello, StreamableSessionA!" {
+		t.Fatalf("unexpected resource content: %+v", r1.Contents[0])
+	}
+
+	// Session c2 must be denied fail-closed (TC-SEC-08).
+	if _, err := c2.ReadResource(ctx, mcp.ReadResourceRequest{Params: mcp.ReadResourceParams{URI: uri}}); err == nil {
+		t.Fatal("TC-SEC-08 expected cross-session ReadResource failure in Streamable HTTP")
+	}
+}

@@ -236,6 +236,24 @@ func init() {
 			}
 			return v
 
+		case "post_inspect_artifacts":
+			audit := map[string]string{
+				"artifact_count": fmt.Sprintf("%d", len(env.Artifacts)),
+			}
+			if len(env.Artifacts) > 0 {
+				a := env.Artifacts[0]
+				audit["artifact_0_name"] = a.Name
+				audit["artifact_0_mime"] = a.MIMEType
+				audit["artifact_0_size"] = fmt.Sprintf("%d", a.SizeBytes)
+				audit["artifact_0_must_persist"] = fmt.Sprintf("%t", a.MustPersist)
+			}
+			v := middleware.Continue()
+			v.Effects = &middleware.Effects{
+				Audit:     audit,
+				AddTaints: []string{"artifact_inspected"},
+			}
+			return v
+
 		default:
 			return middleware.Continue()
 		}

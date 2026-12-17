@@ -85,6 +85,8 @@ type CallRequest struct {
 // CallResult represents the outcome of Engine.CallTool.
 type CallResult struct {
 	Response        abi.CallToolResponse
+	Artifacts       []pkgmw.PersistedArtifact
+	SpillWarning    string
 	CallOrigin      string
 	EscalateModel   string
 	AuditTags       map[string]string
@@ -125,6 +127,7 @@ type Engine struct {
 	descCache *DescribeCache
 	httpTrans http.RoundTripper
 	mwEngine  *internalmw.Engine
+	spillMgr  *spillManager
 
 	updateMu sync.Mutex
 
@@ -167,12 +170,19 @@ func New(ctx context.Context, cfg Config) (*Engine, error) {
 		pol.Modules = make(map[string]policy.ModulePolicy)
 	}
 
+	spillMgr, err := newSpillManager(pol, cfg.WorkspaceSpillStore, logger)
+	if err != nil {
+		return nil, fmt.Errorf("init spill store: %w", err)
+	}
+
 	hostBindings, err := buildHostModulesForMode(cfg, pol.Defaults.EffectiveTools)
 	if err != nil {
+		_ = spillMgr.Close()
 		return nil, err
 	}
 	moduleIDs, err := selectWasmModules(cfg, pol, hostBindings)
 	if err != nil {
+		_ = spillMgr.Close()
 		return nil, err
 	}
 
@@ -181,11 +191,12 @@ func New(ctx context.Context, cfg Config) (*Engine, error) {
 		ApprovalHandler:     cfg.ApprovalHandler,
 		AuditSink:           cfg.AuditSink,
 		ResponseCache:       cfg.ResponseCache,
-		WorkspaceSpillStore: cfg.WorkspaceSpillStore,
+		WorkspaceSpillStore: spillMgr,
 		CompilationCache:    cfg.CompilationCache.internal(),
 		Logger:              logger,
 	})
 	if err != nil {
+		_ = spillMgr.Close()
 		return nil, fmt.Errorf("init middleware engine: %w", err)
 	}
 
@@ -198,6 +209,7 @@ func New(ctx context.Context, cfg Config) (*Engine, error) {
 		descCache:   descCache,
 		httpTrans:   cfg.HTTPTransport,
 		mwEngine:    mwEngine,
+		spillMgr:    spillMgr,
 		hostModules: hostBindings,
 		prefixes:    make(map[string]string, len(moduleIDs)+len(hostBindings)),
 		descs:       make(map[string]abi.DescribeResponse, len(moduleIDs)+len(hostBindings)),
@@ -258,6 +270,10 @@ func (e *Engine) initCatalog(ctx context.Context, moduleIDs []string) error {
 func (e *Engine) newModuleSlot(id string, modPol policy.ModulePolicy) *updater.ModuleSlot {
 	scrubber := dlp.NewScrubber()
 	resolver := provider.NewScopedResolver(id, modPol, e.chain, scrubber.RegisterSecret)
+	hostCaps := &abi.HostCapabilities{
+		ArtifactSink:   e.spillMgr != nil && e.spillMgr.sinkEnabledForModule(id, modPol.EffectiveSpill),
+		MaxInlineBytes: modPol.EffectiveSpill.MaxInlineBytes,
+	}
 	return updater.NewModuleSlot(updater.SlotConfig{
 		ModuleID:         id,
 		BundlePath:       modPol.Bundle,
@@ -268,6 +284,7 @@ func (e *Engine) newModuleSlot(id string, modPol policy.ModulePolicy) *updater.M
 		HTTPTransport:    e.httpTrans,
 		CompilationCache: e.compCache.internal(),
 		DescribeCache:    e.descCache,
+		HostCapabilities: hostCaps,
 		ValidateTools:    e.validateNoCollisions,
 		OnToolsChanged: func(changedID string, newDesc abi.DescribeResponse) {
 			e.onSlotToolsChanged(changedID, newDesc)
@@ -716,13 +733,25 @@ func (e *Engine) ListTools(ctx context.Context, sessionID string, meta abi.MWCal
 	return e.FilterTools(ctx, sessionID, meta, base)
 }
 
-// ListResourceTemplates returns all exposed resource templates across modules.
+// ListResourceTemplates returns all exposed resource templates across modules and artifact stores.
 func (e *Engine) ListResourceTemplates(_ context.Context) []ResourceTemplateDescriptor {
 	e.mu.RLock()
-	defer e.mu.RUnlock()
 	out := make([]ResourceTemplateDescriptor, len(e.resEntries))
 	for i, entry := range e.resEntries {
 		out[i] = entry.desc
+	}
+	e.mu.RUnlock()
+
+	if e.spillMgr != nil {
+		if tmpl := e.spillMgr.ResourceTemplate(); tmpl != nil {
+			out = append(out, ResourceTemplateDescriptor{
+				ModuleID:    "_artifacts",
+				URITemplate: tmpl.URITemplate,
+				Name:        tmpl.Name,
+				Description: tmpl.Description,
+				MIMEType:    tmpl.MIMEType,
+			})
+		}
 	}
 	return out
 }
@@ -751,6 +780,7 @@ func (e *Engine) CallTool(ctx context.Context, req CallRequest) CallResult {
 func (e *Engine) callRealTool(ctx context.Context, req CallRequest) CallResult {
 	e.mu.RLock()
 	em, known := e.exposedMeta[req.Tool]
+	effSpill := e.effectiveSpillLocked(em.moduleID)
 	e.mu.RUnlock()
 
 	if !known {
@@ -765,6 +795,13 @@ func (e *Engine) callRealTool(ctx context.Context, req CallRequest) CallResult {
 		}
 	}
 
+	mode, maxInline, previewBytes := effSpill.EffectiveForTool(em.rawName)
+	sinkEnabled := e.spillMgr != nil && e.spillMgr.sinkEnabledForModule(em.moduleID, effSpill) && mode != policy.SpillModeNever
+	hostCaps := &abi.HostCapabilities{
+		ArtifactSink:   sinkEnabled,
+		MaxInlineBytes: maxInline,
+	}
+
 	res := e.mwEngine.ExecuteCall(ctx, internalmw.CallRequest{
 		CallID:          req.CallID,
 		SessionID:       req.SessionID,
@@ -775,14 +812,20 @@ func (e *Engine) callRealTool(ctx context.Context, req CallRequest) CallResult {
 		Tags:            slices.Clone(em.tags),
 		Args:            slices.Clone(req.Arguments),
 		Meta:            req.Meta,
-		ApprovalGrant:   req.ApprovalGrant,
-		DryRun:          req.DryRun,
+		SpillRule: pkgmw.SpillRule{
+			Mode:           mode,
+			MaxInlineBytes: maxInline,
+			PreviewBytes:   previewBytes,
+		},
+		ApprovalGrant: req.ApprovalGrant,
+		DryRun:        req.DryRun,
 	}, func(callCtx context.Context, finalArgs json.RawMessage) (abi.CallToolResponse, error) {
 		abiReq := abi.CallToolRequest{
 			Name:               em.rawName,
 			Arguments:          finalArgs,
 			GrantedScopes:      slices.Clone(em.effectiveScopes),
 			PreCallMiddlewares: internalmw.PreCallMiddlewaresFromContext(callCtx),
+			HostCapabilities:   hostCaps,
 		}
 		if em.hostMod != nil {
 			return em.hostMod.CallTool(callCtx, abiReq)
@@ -792,6 +835,8 @@ func (e *Engine) callRealTool(ctx context.Context, req CallRequest) CallResult {
 
 	return CallResult{
 		Response:        res.Response,
+		Artifacts:       res.Artifacts,
+		SpillWarning:    res.SpillWarning,
 		CallOrigin:      res.CallOrigin,
 		EscalateModel:   res.EscalateModel,
 		AuditTags:       res.AuditTags,
@@ -800,10 +845,28 @@ func (e *Engine) callRealTool(ctx context.Context, req CallRequest) CallResult {
 	}
 }
 
-// ReadResource resolves uri against registered resource templates and invokes
-// mcp_read_resource on the owning module slot.
+func (e *Engine) effectiveSpillLocked(moduleID string) policy.EffectiveSpillPolicy {
+	if modPol, ok := e.policy.Modules[moduleID]; ok {
+		return modPol.EffectiveSpill
+	}
+	return e.policy.Defaults.EffectiveSpill
+}
+
+// ReadResource resolves uri against artifact spill stores and registered resource templates.
 func (e *Engine) ReadResource(ctx context.Context, uri string) (abi.ReadResourceResponse, error) {
+	return e.ReadResourceForSession(ctx, "", uri)
+}
+
+// ReadResourceForSession resolves uri for sessionID (enforcing session isolation on
+// spilled mcpwasi://artifacts/... resources) or routes to owning module resource templates.
+func (e *Engine) ReadResourceForSession(ctx context.Context, sessionID, uri string) (abi.ReadResourceResponse, error) {
 	e.EnsureAllLatest(ctx)
+
+	if e.spillMgr != nil {
+		if resp, handled, err := e.spillMgr.ReadResource(ctx, sessionID, uri); handled {
+			return resp, err
+		}
+	}
 
 	e.mu.RLock()
 	entries := slices.Clone(e.resEntries)
@@ -817,10 +880,13 @@ func (e *Engine) ReadResource(ctx context.Context, uri string) (abi.ReadResource
 	return abi.ReadResourceResponse{}, fmt.Errorf("no resource template matches URI %q", uri)
 }
 
-// CleanupSession removes all session-scoped middleware state and taints.
+// CleanupSession removes all session-scoped middleware state, taints, and spilled artifacts.
 func (e *Engine) CleanupSession(sessionID string) {
 	if e.mwEngine != nil {
 		e.mwEngine.CleanupSession(sessionID)
+	}
+	if e.spillMgr != nil {
+		_ = e.spillMgr.CleanupSession(sessionID)
 	}
 }
 
@@ -882,6 +948,11 @@ func (e *Engine) Close(ctx context.Context) error {
 	}
 	if e.mwEngine != nil {
 		if err := e.mwEngine.Close(ctx); err != nil && firstErr == nil {
+			firstErr = err
+		}
+	}
+	if e.spillMgr != nil {
+		if err := e.spillMgr.Close(); err != nil && firstErr == nil {
 			firstErr = err
 		}
 	}

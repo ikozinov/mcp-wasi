@@ -536,6 +536,10 @@ func (js *JiraServer) searchIssues(req guest.CallRequest) guest.CallToolResponse
 		return guest.TextResult("No issues found")
 	}
 
+	if req.SupportsArtifactSink() {
+		return formatSearchIssuesArtifact(jql, issues, hasMore)
+	}
+
 	parts := make([]string, 0, len(issues))
 	for _, issue := range issues {
 		parts = append(parts, js.formatIssueMaps(issue.Key, issue.Fields, extraFields))
@@ -543,6 +547,36 @@ func (js *JiraServer) searchIssues(req guest.CallRequest) guest.CallToolResponse
 
 	header := fmt.Sprintf("Found %d issue(s), hasMore=%t\n\n", len(issues), hasMore)
 	return guest.TextResult(header + strings.Join(parts, "\n---\n"))
+}
+
+func formatSearchIssuesArtifact(jql string, issues []apiIssue, hasMore bool) guest.CallToolResponse {
+	rawJSON, err := json.MarshalIndent(map[string]any{
+		"jql":      jql,
+		"count":    len(issues),
+		"has_more": hasMore,
+		"issues":   issues,
+	}, "", "  ")
+	if err != nil {
+		return guest.ErrorResult(err.Error())
+	}
+
+	var b strings.Builder
+	fmt.Fprintf(&b, "Found %d issue(s), hasMore=%t\n", len(issues), hasMore)
+	shown := min(len(issues), 10)
+	for _, issue := range issues[:shown] {
+		summary := mapString(issue.Fields, "summary")
+		status := nestedString(issue.Fields, "status", "name")
+		fmt.Fprintf(&b, "- %s: [%s] %s\n", issue.Key, status, summary)
+	}
+	if shown < len(issues) {
+		fmt.Fprintf(&b, "... and %d more (full list in search_issues.json artifact)", len(issues)-shown)
+	}
+
+	art := guest.DataArtifact("search_issues.json", "application/json", string(rawJSON), map[string]string{
+		"count":    strconv.Itoa(len(issues)),
+		"has_more": strconv.FormatBool(hasMore),
+	})
+	return guest.TextResultWithArtifacts(strings.TrimRight(b.String(), "\n"), art)
 }
 
 func (js *JiraServer) listFields(req guest.CallRequest) guest.CallToolResponse {

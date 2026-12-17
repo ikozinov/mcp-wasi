@@ -20,9 +20,10 @@ const (
 	minTimeoutSec     = 1
 	maxTimeoutSec     = 600
 
-	defaultMaxRows = 100
-	minMaxRows     = 1
-	maxMaxRows     = 1000
+	defaultMaxRows     = 100
+	minMaxRows         = 1
+	standardMaxMaxRows = 1000
+	maxMaxRows         = 50000
 
 	maxSingleHTTPTimeout = 55 * time.Second
 	cancelHTTPTimeout    = 5 * time.Second

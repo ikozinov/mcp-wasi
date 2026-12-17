@@ -1,6 +1,7 @@
 package runtime_test
 
 import (
+	"context"
 	"encoding/json"
 	"os"
 	"path/filepath"
@@ -307,5 +308,93 @@ func TestEvilModuleTaintRecoveryPreservesGrantedScopes(t *testing.T) {
 	}
 	if !slices.Equal(got2.Init, wantInit) {
 		t.Fatalf("after taint recovery init scopes = %v, want %v", got2.Init, wantInit)
+	}
+}
+
+func TestEvilModuleTaintRecoveryPreservesHostCapabilitiesAndDLPScrubsArtifacts(t *testing.T) {
+	ctx := t.Context()
+	wasmBytes := loadFixture(t, "evil-module.wasm")
+
+	secret := "top-secret-token-xyz123"
+	mod, err := runtime.NewModule(ctx, wasmBytes, runtime.Config{
+		ModuleID:    "evil-caps",
+		MaxMemoryMB: 64,
+		CallTimeout: 500 * time.Millisecond,
+		Handlers: runtime.HostHandlers{
+			Config: func(_ context.Context, key string) (string, bool) {
+				if key == "EXPOSED_SECRET" {
+					return secret, true
+				}
+				return "", false
+			},
+			Scrub: func(text string) string {
+				return strings.ReplaceAll(text, secret, "[REDACTED]")
+			},
+		},
+	})
+	if err != nil {
+		t.Fatalf("NewModule(evil) failed: %v", err)
+	}
+	defer func() { _ = mod.Close(ctx) }()
+
+	wantCaps := abi.HostCapabilities{ArtifactSink: true, MaxInlineBytes: 4096}
+	if _, initErr := mod.Init(ctx, abi.InitRequest{
+		GrantedScopes:    []string{"read"},
+		HostCapabilities: &wantCaps,
+	}); initErr != nil {
+		t.Fatalf("Init failed: %v", initErr)
+	}
+
+	// Verify HostCapabilities before timeout.
+	resp1, err := mod.CallTool(ctx, abi.CallToolRequest{Name: "evil_host_caps"})
+	if err != nil || resp1.IsError {
+		t.Fatalf("evil_host_caps before timeout failed: resp=%+v err=%v", resp1, err)
+	}
+	var caps1 struct {
+		Init abi.HostCapabilities `json:"init"`
+		Call abi.HostCapabilities `json:"call"`
+	}
+	if uErr := json.Unmarshal([]byte(resp1.Content[0].Text), &caps1); uErr != nil {
+		t.Fatal(uErr)
+	}
+	if caps1.Init != wantCaps || caps1.Call != wantCaps {
+		t.Fatalf("before timeout caps = %+v, want %+v", caps1, wantCaps)
+	}
+
+	// Trigger timeout taint.
+	if _, err = mod.CallTool(ctx, abi.CallToolRequest{Name: "evil_infinite_loop"}); err == nil {
+		t.Fatal("expected timeout error from evil_infinite_loop")
+	}
+
+	// Verify HostCapabilities after taint recovery.
+	resp2, err := mod.CallTool(ctx, abi.CallToolRequest{Name: "evil_host_caps"})
+	if err != nil || resp2.IsError {
+		t.Fatalf("evil_host_caps after recovery failed: resp=%+v err=%v", resp2, err)
+	}
+	var caps2 struct {
+		Init abi.HostCapabilities `json:"init"`
+		Call abi.HostCapabilities `json:"call"`
+	}
+	if uErr := json.Unmarshal([]byte(resp2.Content[0].Text), &caps2); uErr != nil {
+		t.Fatal(uErr)
+	}
+	if caps2.Init != wantCaps || caps2.Call != wantCaps {
+		t.Fatalf("after recovery caps = %+v, want %+v", caps2, wantCaps)
+	}
+
+	// Verify DLP scrubbing on guest-emitted Artifact fields (Name, Text, Metadata).
+	artResp, err := mod.CallTool(ctx, abi.CallToolRequest{
+		Name:      "evil_emit_artifact",
+		Arguments: json.RawMessage(`{"name":"report.txt","kind":"text","mime_type":"text/plain","secret_key":"EXPOSED_SECRET"}`),
+	})
+	if err != nil || artResp.IsError || len(artResp.Artifacts) != 1 {
+		t.Fatalf("evil_emit_artifact failed: resp=%+v err=%v", artResp, err)
+	}
+	a := artResp.Artifacts[0]
+	if strings.Contains(a.Name, secret) || strings.Contains(a.Text, secret) || strings.Contains(a.Metadata["secret"], secret) {
+		t.Fatalf("secret leaked in artifact: %+v", a)
+	}
+	if !strings.Contains(a.Name, "[REDACTED]") || !strings.Contains(a.Text, "[REDACTED]") || a.Metadata["secret"] != "[REDACTED]" {
+		t.Fatalf("expected [REDACTED] in artifact fields, got %+v", a)
 	}
 }

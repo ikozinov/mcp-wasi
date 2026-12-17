@@ -162,6 +162,7 @@ type SlotConfig struct {
 	HTTPTransport    http.RoundTripper
 	CompilationCache *runtime.CompilationCache
 	DescribeCache    DescribeCache
+	HostCapabilities *abi.HostCapabilities
 	Trigger          UpdateTrigger
 	ValidateTools    func(moduleID string, desc abi.DescribeResponse) error
 	OnToolsChanged   func(moduleID string, desc abi.DescribeResponse)
@@ -469,7 +470,11 @@ func (s *ModuleSlot) loadRevisionWithConfig(
 
 	rtCfg := s.buildRuntimeConfig(modPol, resolver, scrubber, configFn)
 	grantedScopes := modPol.EffectiveTools.GrantedManifestScopes(b.Manifest.Capabilities.Tools.Scopes)
-	initReq := abi.InitRequest{Config: initCfg, GrantedScopes: grantedScopes}
+	initReq := abi.InitRequest{
+		Config:           initCfg,
+		GrantedScopes:    grantedScopes,
+		HostCapabilities: cloneHostCapabilities(s.cfg.HostCapabilities),
+	}
 
 	isLazy := modPol.EffectiveLimits.InitMode == policy.ModuleInitModeLazy
 	desc, liveMod, stage, err := s.resolveDescribeAndInstance(ctx, b, rtCfg, initReq, isLazy, forceProbe)
@@ -789,7 +794,20 @@ func (s *ModuleSlot) CallTool(ctx context.Context, req abi.CallToolRequest) (abi
 
 	req.GrantedScopes = slices.Clone(decision.EffectiveScopes)
 	req.PreCallMiddlewares = slices.Clone(req.PreCallMiddlewares)
+	if req.HostCapabilities == nil {
+		req.HostCapabilities = cloneHostCapabilities(s.cfg.HostCapabilities)
+	} else {
+		req.HostCapabilities = cloneHostCapabilities(req.HostCapabilities)
+	}
 	return mod.CallTool(ctx, req)
+}
+
+func cloneHostCapabilities(in *abi.HostCapabilities) *abi.HostCapabilities {
+	if in == nil {
+		return nil
+	}
+	cp := *in
+	return &cp
 }
 
 // ReadResource checks for updates, acquires the active revision, and reads the resource.

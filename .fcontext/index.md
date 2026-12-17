@@ -30,6 +30,7 @@ tags: [index, okf, mcp-wasi]
 - [ADR-008: Диалектные SQL/MongoDB мидлвари `mw-sqlguard` на базе `bytebase/omni`](./_topics/adr-008-mw-sqlguard.md)
 - [ADR-010: Встраиваемый Go Runtime SDK (`pkg/engine`), ленивые `.mcpw`, нативные Go-тулы и Async HITL](./_topics/adr-010-embeddable-runtime-sdk.md)
 - [ADR-011: Отложенный каталог инструментов и лексический поиск (`search_tools` + `call_tool`, Zero-Embedding BM25 и Prompt-Cache Stability)](./_topics/adr-011-tool-discovery-and-search.md)
+- [ADR-012: Сохранение результатов MCP-тулов в файлы и артефакты (Zero-FS Hybrid Spill, MCP Resource Fallback и Dual-Mode совместимость)](./_topics/adr-012-artifact-spill-and-file-offload.md)
 - [Анализ эталонных серверов `mcp-servers-go` и план портирования `confl-mcp` / `jira-mcp`](./_topics/reference-mcp-servers-analysis.md)
 
 ## Спецификации и задачи (`_requirements/`)
@@ -82,3 +83,8 @@ tags: [index, okf, mcp-wasi]
   - [TASK-038](./_requirements/docs/TASK-038.md) `[P1]` — `ToolSpec.Keywords`, схема `discovery:` / `keywords` в `policy.yaml` и Zero-Dep лексический поиск (`BM25`)
   - [TASK-039](./_requirements/docs/TASK-039.md) `[P1]` — Интеграция `Engine.SearchTools`, мета-тулов `search_tools`/`call_tool`, защиты от коллизий и проекции в `internal/mcphost`
   - [TASK-040](./_requirements/docs/TASK-040.md) `[P1]` — Security/Adversarial тесты, сквозные E2E (`tests/e2e/discovery_test.go`), примеры конфига и `README.md`
+- **[REQ-013](./_requirements/docs/REQ-013.md)** `[P1]` — Сохранение результатов MCP-тулов в файлы и артефакты (`Zero-FS Hybrid Spill`, `FileSpillStore` & `MCPResourceSpillStore`, Dual-Mode совместимость и эталонная конформанс-матрица на фейках)
+  - [TASK-041](./_requirements/docs/TASK-041.md) `[P1]` — Tool & Middleware ABI v1 (`HostCapabilities`, `Artifact`, `MWArtifactMeta`), `sdk/guest`, DLP-скраббинг, Runtime taint recovery и схема `spill:` + `BindPathVars` в `pkg/policy`
+  - [TASK-042](./_requirements/docs/TASK-042.md) `[P1]` — `FileSpillStore` & `MCPResourceSpillStore`, `Degrade-to-truncated`, интеграция в `middleware`, `pkg/engine`, `internal/mcphost` и security/adversarial тесты (`TC-SEC-01..11`)
+  - [TASK-043](./_requirements/docs/TASK-043.md) `[P1]` — Адаптация всех 6 `examples/*` (`snowflake-mcp` JSONL, `confl-mcp`, `jira-mcp`, `gitlab-mcp`, `slack`, `hello`) и Tier-1 контрактные тесты на фейках (`TC-EX-01..11`)
+  - [TASK-044](./_requirements/docs/TASK-044.md) `[P1]` — Сквозная Tier-2/3 E2E конформанс-матрица (`tests/e2e/artifacts_test.go`), `configs/policy.example.yaml`, `README.md` и Quality Gate

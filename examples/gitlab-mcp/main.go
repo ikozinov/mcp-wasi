@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"math"
 	"net/http"
+	"path"
 	"strconv"
 	"strings"
 	"sync"
@@ -173,7 +174,11 @@ func (gs *GitLabServer) getMergeRequestDiffs(req guest.CallRequest) guest.CallTo
 		return guest.ErrorResult(formatGitLabError(fmt.Sprintf("diffs for merge request !%d in project %q", mrIID, projectID), resp, err))
 	}
 
-	return jsonTextResult(buildPaginatedResult(diffs, page, perPage, resp))
+	paginated := buildPaginatedResult(diffs, page, perPage, resp)
+	if !req.SupportsArtifactSink() {
+		return jsonTextResult(paginated)
+	}
+	return formatMergeRequestDiffsArtifact(mrIID, unidiff, paginated)
 }
 
 func (gs *GitLabServer) getFileContents(req guest.CallRequest) guest.CallToolResponse {
@@ -211,10 +216,24 @@ func (gs *GitLabServer) getFileContents(req guest.CallRequest) guest.CallToolRes
 	if err != nil {
 		return guest.ErrorResult(formatGitLabError(fmt.Sprintf("file %q (ref=%s) in project %q", filePath, ref, projectID), resp, err))
 	}
-	if guardErr := decodeAndValidateFile(file, gs.cfg.MaxFileBytes); guardErr != nil {
+	decoded, isBinary, guardErr := decodeFileBytes(file, gs.cfg.MaxFileBytes)
+	if guardErr != nil {
 		return guest.ErrorResult(guardErr.Error())
 	}
-	return jsonTextResult(file)
+	if !req.SupportsArtifactSink() {
+		if isBinary {
+			return guest.ErrorResult(fmt.Sprintf(
+				"file %q is binary or non-UTF-8 (ref=%s, size=%d, sha256=%s); binary files cannot be returned as text",
+				file.FilePath, file.Ref, file.Size, file.SHA256,
+			))
+		}
+		if strings.EqualFold(file.Encoding, "base64") {
+			file.Content = string(decoded)
+			file.Encoding = "text"
+		}
+		return jsonTextResult(file)
+	}
+	return formatFileArtifactResult(file, filePath, ref, decoded, isBinary)
 }
 
 func (gs *GitLabServer) listMergeRequestDiscussions(req guest.CallRequest) guest.CallToolResponse {
@@ -359,13 +378,13 @@ func optionalBool(req guest.CallRequest, key string, defaultVal bool) (bool, err
 	}
 }
 
-func decodeAndValidateFile(file *gitlab.File, maxBytes int) error {
+func decodeFileBytes(file *gitlab.File, maxBytes int) ([]byte, bool, error) {
 	if file == nil {
-		return errors.New("gitlab returned empty file metadata")
+		return nil, false, errors.New("gitlab returned empty file metadata")
 	}
 	maxKB := maxBytes / 1024
 	if file.Size > int64(maxBytes) {
-		return fmt.Errorf(
+		return nil, false, fmt.Errorf(
 			"file %q exceeds GITLAB_MAX_FILE_KB limit (%d bytes > %d KiB / %d bytes, blob_id=%s)",
 			file.FilePath, file.Size, maxKB, maxBytes, file.BlobID,
 		)
@@ -375,7 +394,7 @@ func decodeAndValidateFile(file *gitlab.File, maxBytes int) error {
 	if strings.EqualFold(file.Encoding, "base64") {
 		raw, err := base64.StdEncoding.DecodeString(file.Content)
 		if err != nil {
-			return fmt.Errorf("decode base64 content for %q: %w", file.FilePath, err)
+			return nil, false, fmt.Errorf("decode base64 content for %q: %w", file.FilePath, err)
 		}
 		decoded = raw
 	} else {
@@ -383,23 +402,136 @@ func decodeAndValidateFile(file *gitlab.File, maxBytes int) error {
 	}
 
 	if len(decoded) > maxBytes {
-		return fmt.Errorf(
+		return nil, false, fmt.Errorf(
 			"file %q decoded size exceeds GITLAB_MAX_FILE_KB limit (%d bytes > %d KiB / %d bytes, blob_id=%s)",
 			file.FilePath, len(decoded), maxKB, maxBytes, file.BlobID,
 		)
 	}
-	if bytes.IndexByte(decoded, 0) >= 0 || !utf8.Valid(decoded) {
-		return fmt.Errorf(
-			"file %q is binary or non-UTF-8 (ref=%s, size=%d, sha256=%s); binary files cannot be returned as text",
-			file.FilePath, file.Ref, file.Size, file.SHA256,
-		)
+	isBinary := bytes.IndexByte(decoded, 0) >= 0 || !utf8.Valid(decoded)
+	return decoded, isBinary, nil
+}
+
+func formatFileArtifactResult(file *gitlab.File, filePath, ref string, decoded []byte, isBinary bool) guest.CallToolResponse {
+	baseName := path.Base(filePath)
+	if baseName == "." || baseName == "/" || baseName == "" {
+		baseName = "file"
+	}
+	resolvedRef := file.Ref
+	if resolvedRef == "" {
+		resolvedRef = ref
+	}
+	summary := map[string]any{
+		"file_name": file.FileName,
+		"file_path": file.FilePath,
+		"ref":       resolvedRef,
+		"size":      len(decoded),
+		"sha256":    file.SHA256,
+		"blob_id":   file.BlobID,
+		"is_binary": isBinary,
+	}
+	summaryJSON, err := json.MarshalIndent(summary, "", "  ")
+	if err != nil {
+		return guest.Errorf("marshal response JSON: %v", err)
 	}
 
-	if strings.EqualFold(file.Encoding, "base64") {
-		file.Content = string(decoded)
-		file.Encoding = "text"
+	meta := map[string]string{
+		"file_path": file.FilePath,
+		"ref":       resolvedRef,
+		"size":      strconv.Itoa(len(decoded)),
+		"sha256":    file.SHA256,
+		"is_binary": strconv.FormatBool(isBinary),
 	}
-	return nil
+	var art guest.Artifact
+	if isBinary {
+		art = guest.BinaryArtifact(baseName, mimeForFileName(baseName), decoded, meta)
+	} else {
+		art = guest.TextArtifact(baseName, "text/plain; charset=utf-8", string(decoded), meta)
+		art.MustPersist = true
+	}
+	return guest.TextResultWithArtifacts(string(summaryJSON), art)
+}
+
+func mimeForFileName(name string) string {
+	switch strings.ToLower(path.Ext(name)) {
+	case ".png":
+		return "image/png"
+	case ".jpg", ".jpeg":
+		return "image/jpeg"
+	case ".gif":
+		return "image/gif"
+	case ".webp":
+		return "image/webp"
+	case ".pdf":
+		return "application/pdf"
+	default:
+		return "application/octet-stream"
+	}
+}
+
+func formatMergeRequestDiffsArtifact(mrIID int, unidiff bool, paginated PaginatedResult[*gitlab.MergeRequestDiff]) guest.CallToolResponse {
+	meta := map[string]string{
+		"merge_request_iid": strconv.Itoa(mrIID),
+		"page":              strconv.Itoa(paginated.Page),
+		"per_page":          strconv.Itoa(paginated.PerPage),
+		"item_count":        strconv.Itoa(len(paginated.Items)),
+		"unidiff":           strconv.FormatBool(unidiff),
+	}
+	if paginated.TotalItems > 0 {
+		meta["total_items"] = strconv.Itoa(paginated.TotalItems)
+	}
+	if paginated.TotalPages > 0 {
+		meta["total_pages"] = strconv.Itoa(paginated.TotalPages)
+	}
+
+	art, err := buildDiffsArtifact(mrIID, unidiff, paginated, meta)
+	if err != nil {
+		return guest.Errorf("marshal diffs JSON: %v", err)
+	}
+
+	summary, err := json.MarshalIndent(map[string]any{
+		"merge_request_iid": mrIID,
+		"page":              paginated.Page,
+		"per_page":          paginated.PerPage,
+		"next_page":         paginated.NextPage,
+		"total_pages":       paginated.TotalPages,
+		"total_items":       paginated.TotalItems,
+		"count":             len(paginated.Items),
+		"unidiff":           unidiff,
+	}, "", "  ")
+	if err != nil {
+		return guest.Errorf("marshal response JSON: %v", err)
+	}
+	return guest.TextResultWithArtifacts(string(summary), art)
+}
+
+func buildDiffsArtifact(
+	mrIID int,
+	unidiff bool,
+	paginated PaginatedResult[*gitlab.MergeRequestDiff],
+	meta map[string]string,
+) (guest.Artifact, error) {
+	if !unidiff {
+		raw, err := json.MarshalIndent(paginated, "", "  ")
+		if err != nil {
+			return guest.Artifact{}, err
+		}
+		art := guest.DataArtifact(fmt.Sprintf("mr-%d-diffs.json", mrIID), "application/json", string(raw), meta)
+		art.MustPersist = true
+		return art, nil
+	}
+	var b strings.Builder
+	for _, d := range paginated.Items {
+		if d == nil {
+			continue
+		}
+		fmt.Fprintf(&b, "--- a/%s\n+++ b/%s\n%s", d.OldPath, d.NewPath, d.Diff)
+		if !strings.HasSuffix(d.Diff, "\n") {
+			b.WriteByte('\n')
+		}
+	}
+	art := guest.TextArtifact(fmt.Sprintf("mr-%d.diff", mrIID), "text/x-diff", b.String(), meta)
+	art.MustPersist = true
+	return art, nil
 }
 
 func formatGitLabError(action string, resp *gitlab.Response, err error) string {

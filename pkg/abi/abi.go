@@ -83,11 +83,37 @@ type ResourceTemplateSpec struct {
 	MIMEType    string `json:"mime_type,omitempty"`
 }
 
+// ArtifactKind classifies a structured/file artifact emitted by a guest tool.
+const (
+	ArtifactKindData   = "data"   // structured machine-readable dataset (JSONL, JSON, CSV)
+	ArtifactKindText   = "text"   // plain text, markdown, diff, source code
+	ArtifactKindBinary = "binary" // arbitrary binary payload (PDF, PNG, XLSX, archives)
+)
+
+// HostCapabilities advertises optional host runtime features to guest modules.
+type HostCapabilities struct {
+	ArtifactSink   bool `json:"artifact_sink,omitempty"`
+	MaxInlineBytes int  `json:"max_inline_bytes,omitempty"`
+}
+
+// Artifact represents a file-ready payload emitted by a guest tool alongside (or instead of)
+// inline Content blocks. Exactly one of Text or DataBase64 should be populated for non-empty payloads.
+type Artifact struct {
+	Name        string            `json:"name"`                   // suggested filename with extension (e.g. "execute_query.jsonl", "report.pdf")
+	MIMEType    string            `json:"mime_type,omitempty"`    // e.g. "application/x-ndjson", "application/pdf", "text/x-diff"
+	Kind        string            `json:"kind,omitempty"`         // "data" | "text" | "binary" (defaults to "text" or "binary" if DataBase64 != "")
+	Text        string            `json:"text,omitempty"`         // UTF-8 payload for data/text artifacts
+	DataBase64  string            `json:"data_base64,omitempty"`  // standard base64 payload for binary artifacts
+	MustPersist bool              `json:"must_persist,omitempty"` // true for binary downloads where truncated text fallback is invalid
+	Metadata    map[string]string `json:"metadata,omitempty"`     // structured scalar metadata (e.g. rows, total_rows, columns, statement_handle)
+}
+
 // InitRequest passes allowed non-secret config (and opt-in exposed secrets)
 // alongside host-granted tool scopes to mcp_init.
 type InitRequest struct {
-	Config        map[string]string `json:"config,omitempty"`
-	GrantedScopes []string          `json:"granted_scopes,omitempty"`
+	Config           map[string]string `json:"config,omitempty"`
+	GrantedScopes    []string          `json:"granted_scopes,omitempty"`
+	HostCapabilities *HostCapabilities `json:"host_capabilities,omitempty"`
 }
 
 // InitResponse is returned by mcp_init.
@@ -110,6 +136,7 @@ type CallToolRequest struct {
 	Arguments          json.RawMessage     `json:"arguments,omitempty"`
 	GrantedScopes      []string            `json:"granted_scopes,omitempty"`
 	PreCallMiddlewares []AppliedMiddleware `json:"pre_call_middlewares,omitempty"`
+	HostCapabilities   *HostCapabilities   `json:"host_capabilities,omitempty"`
 }
 
 // ContentBlock represents an output item in CallToolResponse.
@@ -122,9 +149,10 @@ type ContentBlock struct {
 
 // CallToolResponse is returned by mcp_call_tool.
 type CallToolResponse struct {
-	Content []ContentBlock `json:"content,omitempty"`
-	IsError bool           `json:"is_error,omitempty"`
-	Error   string         `json:"error,omitempty"`
+	Content   []ContentBlock `json:"content,omitempty"`
+	Artifacts []Artifact     `json:"artifacts,omitempty"`
+	IsError   bool           `json:"is_error,omitempty"`
+	Error     string         `json:"error,omitempty"`
 }
 
 // ReadResourceRequest is passed to mcp_read_resource.

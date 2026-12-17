@@ -105,6 +105,16 @@ type MWFilterToolsResponse struct {
 	Effects *MWEffects    `json:"effects,omitempty"`
 }
 
+// MWArtifactMeta is a lightweight summary of an emitted artifact passed into mw_post_call.
+type MWArtifactMeta struct {
+	Name        string            `json:"name"`
+	MIMEType    string            `json:"mime_type,omitempty"`
+	Kind        string            `json:"kind,omitempty"`
+	SizeBytes   int64             `json:"size_bytes"`
+	MustPersist bool              `json:"must_persist,omitempty"`
+	Metadata    map[string]string `json:"metadata,omitempty"`
+}
+
 // MWCallEnvelope is the input payload for mw_pre_call and mw_post_call.
 type MWCallEnvelope struct {
 	CallID          string                     `json:"call_id"`
@@ -115,6 +125,7 @@ type MWCallEnvelope struct {
 	Tags            []string                   `json:"tags,omitempty"`
 	Args            json.RawMessage            `json:"args,omitempty"`
 	Content         []ContentBlock             `json:"content,omitempty"`
+	Artifacts       []MWArtifactMeta           `json:"artifacts,omitempty"`
 	IsError         bool                       `json:"is_error,omitempty"`
 	Error           string                     `json:"error,omitempty"`
 	DurationMS      int64                      `json:"duration_ms,omitempty"`

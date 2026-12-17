@@ -296,7 +296,7 @@ func toMCPCallToolResult(resp abi.CallToolResponse) *mcp.CallToolResult {
 
 func (h *Host) makeResourceHandler() server.ResourceTemplateHandlerFunc {
 	return func(ctx context.Context, req mcp.ReadResourceRequest) ([]mcp.ResourceContents, error) {
-		resp, err := h.eng.ReadResource(ctx, req.Params.URI)
+		resp, err := h.eng.ReadResourceForSession(ctx, resolveSessionID(ctx), req.Params.URI)
 		if err != nil {
 			return nil, err
 		}

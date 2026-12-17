@@ -46,6 +46,7 @@ type (
 	ToolPatch           = abi.MWToolPatch
 	ToolAnnotations     = abi.ToolAnnotations
 	CallEnvelope        = abi.MWCallEnvelope
+	ArtifactMeta        = abi.MWArtifactMeta
 	ApprovalContext     = abi.MWApprovalContext
 	Verdict             = abi.MWVerdict
 	Effects             = abi.MWEffects

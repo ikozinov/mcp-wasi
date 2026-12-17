@@ -198,8 +198,16 @@ tasks:
       - task: lint-wasm
       - task: vulncheck
 
-  test:
-    desc: Run all tests with race detector
+  test-unit:
+    desc: Run unit, component, and example tests with race detector
+    deps:
+      - build-host
+      - build-fixtures
+    cmds:
+      - go test -race ./cmd/... ./internal/... ./pkg/... ./sdk/... ./examples/hello/... ./examples/confl-mcp/... ./examples/jira-mcp/... ./examples/snowflake-mcp/... ./examples/gitlab-mcp/... ./examples/slack-publisher-mcp/... ./examples/mw-dry-run/... ./examples/mw-sqlguard/...
+
+  test-e2e:
+    desc: Run E2E tests (without -race to avoid wazero JIT slowdown)
     deps:
       - build-host
       - build-fixtures
@@ -213,7 +221,30 @@ tasks:
       - build-mw-sqlguard-pg
       - build-mw-sqlguard-mongo
     cmds:
-      - go test -race ./... ./examples/hello/... ./examples/confl-mcp/... ./examples/jira-mcp/... ./examples/snowflake-mcp/... ./examples/gitlab-mcp/... ./examples/slack-publisher-mcp/... ./examples/mw-dry-run/... ./examples/mw-sqlguard/...
+      - go test ./tests/e2e/...
+
+  test-e2e-race:
+    desc: Run E2E tests with race detector (slow, for nightly/CI)
+    deps:
+      - build-host
+      - build-fixtures
+      - build-confl
+      - build-jira
+      - build-snowflake
+      - build-gitlab
+      - build-slack
+      - build-mw-dry-run
+      - build-mw-sqlguard-snowflake
+      - build-mw-sqlguard-pg
+      - build-mw-sqlguard-mongo
+    cmds:
+      - go test -race -timeout 20m ./tests/e2e/...
+
+  test:
+    desc: Run all tests (unit/examples with -race + E2E)
+    cmds:
+      - task: test-unit
+      - task: test-e2e
 
   check:
     desc: Full quality gate (lint + test -race)

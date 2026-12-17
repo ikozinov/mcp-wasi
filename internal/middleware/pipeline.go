@@ -4,12 +4,14 @@ import (
 	"bytes"
 	"context"
 	"crypto/subtle"
+	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"log/slog"
 	"maps"
 	"slices"
+	"strconv"
 	"strings"
 	"sync/atomic"
 	"time"
@@ -40,6 +42,7 @@ type CallRequest struct {
 	Tags            []string
 	Args            json.RawMessage
 	Meta            abi.MWCallMeta
+	SpillRule       pkgmw.SpillRule
 	ApprovalGrant   *pkgmw.ApprovalGrant
 	DryRun          bool
 }
@@ -47,6 +50,8 @@ type CallRequest struct {
 // CallResult is returned by Engine.ExecuteCall.
 type CallResult struct {
 	Response        abi.CallToolResponse
+	Artifacts       []pkgmw.PersistedArtifact
+	SpillWarning    string
 	CallOrigin      string
 	EscalateModel   string
 	AuditTags       map[string]string
@@ -416,26 +421,28 @@ func withPreCallMiddlewares(ctx context.Context, applied []abi.AppliedMiddleware
 }
 
 type callExecutionState struct {
-	callID          string
-	sid             string
-	store           *StateStore
-	req             CallRequest
-	toolInfo        policy.MatchToolInfo
-	currentArgs     json.RawMessage
-	entered         []pipelineStep
-	appliedPreCall  []abi.AppliedMiddleware
-	fingerprints    []pkgmw.StepFingerprint
-	auditTags       map[string]string
-	hints           abi.MWHints
-	hasHints        bool
-	resp            abi.CallToolResponse
-	callOrigin      string
-	durationMS      int64
-	shortCircuit    bool
-	cacheKey        string
-	dryRun          bool
-	grantUsed       bool
-	pendingApproval *pkgmw.PendingApproval
+	callID           string
+	sid              string
+	store            *StateStore
+	req              CallRequest
+	toolInfo         policy.MatchToolInfo
+	currentArgs      json.RawMessage
+	entered          []pipelineStep
+	appliedPreCall   []abi.AppliedMiddleware
+	fingerprints     []pkgmw.StepFingerprint
+	auditTags        map[string]string
+	hints            abi.MWHints
+	hasHints         bool
+	resp             abi.CallToolResponse
+	spilledArtifacts []pkgmw.PersistedArtifact
+	spillWarning     string
+	callOrigin       string
+	durationMS       int64
+	shortCircuit     bool
+	cacheKey         string
+	dryRun           bool
+	grantUsed        bool
+	pendingApproval  *pkgmw.PendingApproval
 }
 
 // ExecuteCall runs the full Onion Pipeline (pre_call -> cache/tool -> post_call unwind -> hints/audit).
@@ -472,6 +479,8 @@ func (e *Engine) ExecuteCall(ctx context.Context, req CallRequest, invoker ToolI
 
 	return CallResult{
 		Response:        st.resp,
+		Artifacts:       st.spilledArtifacts,
+		SpillWarning:    st.spillWarning,
 		CallOrigin:      st.callOrigin,
 		EscalateModel:   st.hints.EscalateModel,
 		AuditTags:       maps.Clone(st.auditTags),
@@ -786,7 +795,7 @@ func (e *Engine) invokeToolOrCache(ctx context.Context, st *callExecutionState, 
 	})
 
 	if cached, hit := e.cache.Get(ctx, st.cacheKey); hit {
-		st.resp = cached
+		st.resp = cloneCallToolResponse(cached)
 		st.callOrigin = abi.MWOriginRespond
 		return
 	}
@@ -820,6 +829,7 @@ func (e *Engine) runPostCallPhase(ctx context.Context, st *callExecutionState) {
 			Tags:            slices.Clone(st.req.Tags),
 			Args:            slices.Clone(st.currentArgs),
 			Content:         slices.Clone(st.resp.Content),
+			Artifacts:       buildMWArtifactMeta(st.resp.Artifacts),
 			IsError:         st.resp.IsError,
 			Error:           st.resp.Error,
 			DurationMS:      st.durationMS,
@@ -902,23 +912,14 @@ func (e *Engine) applyFinalHintsAndAudit(ctx context.Context, st *callExecutionS
 		return
 	}
 
-	if st.hasHints && st.hints.Cacheable != nil && *st.hints.Cacheable &&
-		!st.resp.IsError && st.callOrigin == abi.MWOriginTool && st.cacheKey != "" {
-		e.cache.Set(ctx, st.cacheKey, st.resp, st.hints.TTLSeconds)
-	}
-	if st.hasHints && st.hints.SpillToWork && !st.resp.IsError {
-		spilled, err := e.spill.Spill(ctx, pkgmw.SpillRequest{
-			CallID:    st.callID,
-			SessionID: st.req.SessionID,
-			ModuleID:  st.req.ModuleID,
-			Tool:      st.req.Tool,
-			Response:  st.resp,
-		})
-		if err == nil {
-			st.resp = spilled
-		} else {
-			e.logger.WarnContext(ctx, "WorkspaceSpillStore failed", "call_id", st.callID, "error", err.Error())
+	if st.resp.IsError {
+		st.resp.Artifacts = nil
+	} else {
+		if st.hasHints && st.hints.Cacheable != nil && *st.hints.Cacheable &&
+			st.callOrigin == abi.MWOriginTool && st.cacheKey != "" {
+			e.cache.Set(ctx, st.cacheKey, cloneCallToolResponse(st.resp), st.hints.TTLSeconds)
 		}
+		e.applySpill(ctx, st)
 	}
 
 	if len(e.steps) == 0 && len(st.auditTags) == 0 && st.hints.EscalateModel == "" {
@@ -1152,4 +1153,136 @@ func isValidJSONObject(raw json.RawMessage) bool {
 	}
 	var obj map[string]any
 	return json.Unmarshal(trimmed, &obj) == nil && obj != nil
+}
+
+func (e *Engine) applySpill(ctx context.Context, st *callExecutionState) {
+	rule := st.req.SpillRule
+	if st.hasHints && st.hints.SpillToWork {
+		rule.ForcedByHint = true
+	}
+
+	hasMustPersist := false
+	for _, a := range st.resp.Artifacts {
+		if a.MustPersist {
+			hasMustPersist = true
+			break
+		}
+	}
+
+	if !shouldInvokeSpill(st.resp, rule, hasMustPersist) {
+		st.resp.Artifacts = nil
+		return
+	}
+
+	spillReq := pkgmw.SpillRequest{
+		CallID:    st.callID,
+		SessionID: st.req.SessionID,
+		ModuleID:  st.req.ModuleID,
+		Tool:      st.req.Tool,
+		RawTool:   st.req.RawTool,
+		Meta:      st.req.Meta,
+		Rule:      rule,
+		Response:  st.resp,
+	}
+
+	if artStore, ok := e.spill.(pkgmw.ArtifactSpillStore); ok {
+		res, err := artStore.SpillWithArtifacts(ctx, spillReq)
+		if err != nil {
+			st.resp.Artifacts = nil
+			e.logger.WarnContext(ctx, "ArtifactSpillStore failed", "call_id", st.callID, "error", err.Error())
+			return
+		}
+		res.Response.Artifacts = nil
+		st.resp = res.Response
+		st.spilledArtifacts = res.Artifacts
+		st.spillWarning = res.Warning
+		recordSpillAuditTags(st.auditTags, res)
+		return
+	}
+
+	spilled, err := e.spill.Spill(ctx, spillReq)
+	if err != nil {
+		st.resp.Artifacts = nil
+		e.logger.WarnContext(ctx, "WorkspaceSpillStore failed", "call_id", st.callID, "error", err.Error())
+		return
+	}
+	spilled.Artifacts = nil
+	st.resp = spilled
+}
+
+func shouldInvokeSpill(resp abi.CallToolResponse, rule pkgmw.SpillRule, hasMustPersist bool) bool {
+	if rule.Mode == policy.SpillModeNever {
+		return hasMustPersist
+	}
+	if len(resp.Artifacts) > 0 || rule.ForcedByHint || rule.Mode == policy.SpillModeAlways {
+		return true
+	}
+	if rule.Mode == policy.SpillModeAuto || rule.Mode == "" {
+		return rule.MaxInlineBytes > 0 && pkgmw.ResponseInlineBytes(resp) > rule.MaxInlineBytes
+	}
+	return false
+}
+
+func recordSpillAuditTags(tags map[string]string, res pkgmw.SpillResult) {
+	if tags == nil {
+		return
+	}
+	if len(res.Artifacts) > 0 {
+		var totalBytes int64
+		for _, a := range res.Artifacts {
+			totalBytes += a.Bytes
+		}
+		tags["spill_count"] = strconv.Itoa(len(res.Artifacts))
+		tags["spill_bytes"] = strconv.FormatInt(totalBytes, 10)
+	}
+	if res.Degraded {
+		tags["spill_degraded"] = "true"
+	}
+}
+
+func buildMWArtifactMeta(artifacts []abi.Artifact) []abi.MWArtifactMeta {
+	if len(artifacts) == 0 {
+		return nil
+	}
+	out := make([]abi.MWArtifactMeta, len(artifacts))
+	for i, a := range artifacts {
+		out[i] = abi.MWArtifactMeta{
+			Name:        a.Name,
+			MIMEType:    a.MIMEType,
+			Kind:        a.Kind,
+			SizeBytes:   estimateArtifactSizeBytes(a),
+			MustPersist: a.MustPersist,
+			Metadata:    maps.Clone(a.Metadata),
+		}
+	}
+	return out
+}
+
+func estimateArtifactSizeBytes(a abi.Artifact) int64 {
+	if a.DataBase64 == "" {
+		return int64(len(a.Text))
+	}
+	n := base64.StdEncoding.DecodedLen(len(a.DataBase64))
+	if len(a.DataBase64) >= 2 && a.DataBase64[len(a.DataBase64)-2] == '=' {
+		n -= 2
+	} else if len(a.DataBase64) >= 1 && a.DataBase64[len(a.DataBase64)-1] == '=' {
+		n--
+	}
+	if n < 0 {
+		return 0
+	}
+	return int64(n)
+}
+
+func cloneCallToolResponse(in abi.CallToolResponse) abi.CallToolResponse {
+	out := in
+	out.Content = slices.Clone(in.Content)
+	if len(in.Artifacts) > 0 {
+		out.Artifacts = make([]abi.Artifact, len(in.Artifacts))
+		for i, a := range in.Artifacts {
+			a.Metadata = maps.Clone(a.Metadata)
+			out.Artifacts[i] = a
+		}
+	}
+	return out
 }

@@ -3,7 +3,10 @@ package main
 import (
 	"errors"
 	"fmt"
+	"maps"
+	"strconv"
 	"strings"
+	"unicode/utf8"
 
 	"github.com/ikozinov/mcp-wasi/sdk/guest"
 )
@@ -50,13 +53,41 @@ func (cs *ConflServer) confluenceGetPage(req guest.CallRequest) guest.CallToolRe
 	}
 
 	simplified := cs.pageToSimplified(page, convertToMarkdown)
-	var result any
-	if includeMetadata {
-		result = map[string]any{"metadata": simplified}
-	} else {
-		result = map[string]any{"content": map[string]any{"value": simplified["content"]}}
+	if req.SupportsArtifactSink() && convertToMarkdown {
+		return pageArtifactResponse(req, pageID, simplified, includeMetadata)
 	}
-	return jsonToolResult(result)
+	return jsonToolResult(buildPageResponseMap(simplified, includeMetadata))
+}
+
+func buildPageResponseMap(simplified map[string]any, includeMetadata bool) map[string]any {
+	if includeMetadata {
+		return map[string]any{"metadata": simplified}
+	}
+	return map[string]any{"content": map[string]any{"value": simplified["content"]}}
+}
+
+func pageArtifactResponse(req guest.CallRequest, pageID string, simplified map[string]any, includeMetadata bool) guest.CallToolResponse {
+	body, _ := simplified["content"].(string)
+	resolvedID := asString(simplified["id"])
+	if resolvedID == "" {
+		resolvedID = resolvePageID(pageID)
+	}
+	if resolvedID == "" {
+		resolvedID = "page"
+	}
+	previewSimplified := maps.Clone(simplified)
+	if len(body) > pagePreviewCap(req) {
+		previewSimplified["content"] = truncateUTF8Safe(body, 2048) + "\n... [truncated; full page in artifact]"
+	}
+	previewJSON, jErr := toJSONResult(buildPageResponseMap(previewSimplified, includeMetadata))
+	if jErr != nil {
+		return guest.ErrorResult(jErr.Error())
+	}
+	art := guest.TextArtifact(resolvedID+".md", "text/markdown", body, map[string]string{
+		"page_id": resolvedID,
+		"title":   asString(simplified["title"]),
+	})
+	return guest.TextResultWithArtifacts(previewJSON, art)
 }
 
 func (cs *ConflServer) loadPageByIDOrTitle(pageID, title, spaceKey string) (map[string]any, *guest.CallToolResponse) {
@@ -103,6 +134,23 @@ func (cs *ConflServer) confluenceGetPageHistory(req guest.CallRequest) guest.Cal
 			"version": version,
 		})
 	}
+	if req.SupportsArtifactSink() && convertToMarkdown {
+		body, _ := simplified["content"].(string)
+		resolvedID := resolvePageID(pageID)
+		preview := maps.Clone(simplified)
+		if len(body) > pagePreviewCap(req) {
+			preview["content"] = truncateUTF8Safe(body, 2048) + "\n... [truncated; full version in artifact]"
+		}
+		previewJSON, jErr := toJSONResult(preview)
+		if jErr != nil {
+			return guest.ErrorResult(jErr.Error())
+		}
+		art := guest.TextArtifact(fmt.Sprintf("%s-v%d.md", resolvedID, version), "text/markdown", body, map[string]string{
+			"page_id": resolvedID,
+			"version": strconv.Itoa(version),
+		})
+		return guest.TextResultWithArtifacts(previewJSON, art)
+	}
 	return jsonToolResult(simplified)
 }
 
@@ -139,12 +187,35 @@ func (cs *ConflServer) confluenceGetPageDiff(req guest.CallRequest) guest.CallTo
 
 	fromContent, _ := fromPage["content"].(string)
 	toContent, _ := toPage["content"].(string)
+	diffText := unifiedDiff(fromVersion, toVersion, fromContent, toContent)
+	if req.SupportsArtifactSink() {
+		previewDiff := diffText
+		if len(previewDiff) > pagePreviewCap(req) {
+			previewDiff = truncateUTF8Safe(diffText, 2048) + "\n... [truncated; full diff in artifact]"
+		}
+		previewJSON, jErr := toJSONResult(map[string]any{
+			"page_id":      resolved,
+			"title":        toPage["title"],
+			"from_version": fromVersion,
+			"to_version":   toVersion,
+			"diff":         previewDiff,
+		})
+		if jErr != nil {
+			return guest.ErrorResult(jErr.Error())
+		}
+		art := guest.TextArtifact(resolved+"-diff.diff", "text/x-diff", diffText, map[string]string{
+			"page_id":      resolved,
+			"from_version": strconv.Itoa(fromVersion),
+			"to_version":   strconv.Itoa(toVersion),
+		})
+		return guest.TextResultWithArtifacts(previewJSON, art)
+	}
 	return jsonToolResult(map[string]any{
 		"page_id":      resolved,
 		"title":        toPage["title"],
 		"from_version": fromVersion,
 		"to_version":   toVersion,
-		"diff":         unifiedDiff(fromVersion, toVersion, fromContent, toContent),
+		"diff":         diffText,
 	})
 }
 
@@ -260,4 +331,22 @@ func (cs *ConflServer) confluenceSearchUser(req guest.CallRequest) guest.CallToo
 
 func escapeCQLString(s string) string {
 	return strings.ReplaceAll(s, `"`, `\"`)
+}
+
+func pagePreviewCap(req guest.CallRequest) int {
+	if capBytes := req.MaxInlineBytes(); capBytes > 0 {
+		return capBytes
+	}
+	return 4096
+}
+
+func truncateUTF8Safe(s string, maxBytes int) string {
+	if maxBytes <= 0 || len(s) <= maxBytes {
+		return s
+	}
+	cut := maxBytes
+	for cut > 0 && !utf8.RuneStart(s[cut]) {
+		cut--
+	}
+	return s[:cut]
 }

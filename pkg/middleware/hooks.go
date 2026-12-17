@@ -283,35 +283,3 @@ func (NoopCache) Get(_ context.Context, _ string) (abi.CallToolResponse, bool) {
 
 // Set is a no-op.
 func (NoopCache) Set(_ context.Context, _ string, _ abi.CallToolResponse, _ int) {}
-
-// SpillRequest describes a response marked with hints.spill_to_work.
-type SpillRequest struct {
-	CallID    string
-	SessionID string
-	ModuleID  string
-	Tool      string
-	Response  abi.CallToolResponse
-}
-
-// WorkspaceSpillStore offloads oversized tool responses to workspace/resource storage.
-type WorkspaceSpillStore interface {
-	Spill(ctx context.Context, req SpillRequest) (abi.CallToolResponse, error)
-}
-
-// NoopSpillStore is the default Core WorkspaceSpillStore that logs a warning and
-// passes the response through unchanged when spill_to_work is requested.
-type NoopSpillStore struct {
-	Logger *slog.Logger
-}
-
-// Spill logs a warning that WorkspaceSpillStore is not configured and returns req.Response unchanged.
-func (s NoopSpillStore) Spill(ctx context.Context, req SpillRequest) (abi.CallToolResponse, error) {
-	if s.Logger != nil {
-		s.Logger.WarnContext(ctx, "spill_to_work hint ignored: WorkspaceSpillStore is not configured",
-			"call_id", req.CallID,
-			"module", req.ModuleID,
-			"tool", req.Tool,
-		)
-	}
-	return req.Response, nil
-}

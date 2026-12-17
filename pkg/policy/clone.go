@@ -58,6 +58,8 @@ func cloneDefaults(d Defaults) Defaults {
 	d.Tools = cloneToolsPolicy(d.Tools)
 	d.EffectiveTools = cloneEffectiveToolsPolicy(d.EffectiveTools)
 	d.Middleware = cloneMiddlewareLimitsPolicy(d.Middleware)
+	d.Spill = cloneSpillPolicy(d.Spill)
+	d.EffectiveSpill = cloneEffectiveSpillPolicy(d.EffectiveSpill)
 	return d
 }
 
@@ -80,6 +82,8 @@ func cloneModulePolicy(m ModulePolicy) ModulePolicy {
 	m.Tools = cloneToolsPolicy(m.Tools)
 	m.Limits.IdleTimeout = clonePtr(m.Limits.IdleTimeout)
 	m.EffectiveTools = cloneEffectiveToolsPolicy(m.EffectiveTools)
+	m.Spill = cloneSpillPolicy(m.Spill)
+	m.EffectiveSpill = cloneEffectiveSpillPolicy(m.EffectiveSpill)
 	return m
 }
 

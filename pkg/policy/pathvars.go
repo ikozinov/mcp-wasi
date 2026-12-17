@@ -7,26 +7,78 @@ import (
 	"strings"
 )
 
-// BindPathVars clones the policy and substitutes ${VAR_NAME} placeholders exclusively
-// inside modules.<id>.fs.mounts[].host_path. It fails closed on unresolved placeholders,
-// path traversal attempts, or missing/non-directory mount targets.
+// BindPathVars clones the policy and substitutes ${VAR_NAME} placeholders inside
+// modules.<id>.fs.mounts[].host_path, defaults.spill.host_dir, and modules.<id>.spill.host_dir.
+// It fails closed on unresolved placeholders, path traversal attempts, or missing/non-directory targets.
 func (p *Policy) BindPathVars(vars map[string]string) (*Policy, error) {
 	if p == nil {
 		return nil, errors.New("policy is nil")
 	}
 	out := p.Clone()
+
+	if err := bindSpillHostDir("defaults.spill", &out.Defaults.Spill, &out.Defaults.EffectiveSpill, vars); err != nil {
+		return nil, err
+	}
+
 	for id, mod := range out.Modules {
-		if len(mod.FS.Mounts) == 0 {
-			continue
+		if len(mod.FS.Mounts) > 0 {
+			mounts, err := bindModuleMounts(id, mod.FS.Mounts, vars)
+			if err != nil {
+				return nil, err
+			}
+			mod.FS.Mounts = mounts
 		}
-		mounts, err := bindModuleMounts(id, mod.FS.Mounts, vars)
-		if err != nil {
-			return nil, err
+		if mod.Spill.HostDir == "" {
+			mod.EffectiveSpill.HostDir = out.Defaults.EffectiveSpill.HostDir
+		} else {
+			if err := bindSpillHostDir(fmt.Sprintf("module %q spill", id), &mod.Spill, &mod.EffectiveSpill, vars); err != nil {
+				return nil, err
+			}
 		}
-		mod.FS.Mounts = mounts
 		out.Modules[id] = mod
 	}
 	return out, nil
+}
+
+func bindSpillHostDir(scope string, sp *SpillPolicy, eff *EffectiveSpillPolicy, vars map[string]string) error {
+	raw := eff.HostDir
+	if sp.HostDir != "" {
+		raw = sp.HostDir
+	}
+	if raw == "" {
+		return nil
+	}
+	resolved, err := resolveBoundSpillDir(scope, raw, eff.Backend == SpillBackendFilesystem, vars)
+	if err != nil {
+		return err
+	}
+	if sp.HostDir != "" {
+		sp.HostDir = resolved
+	}
+	eff.HostDir = resolved
+	return nil
+}
+
+func resolveBoundSpillDir(scope, raw string, validateFS bool, vars map[string]string) (string, error) {
+	if !strings.Contains(raw, "${") {
+		resolved := filepath.Clean(raw)
+		if validateFS {
+			if err := validateSpillHostDirDirect(scope, resolved); err != nil {
+				return "", err
+			}
+		}
+		return resolved, nil
+	}
+	expanded, firstRoot, err := expandSpillHostDir(raw, vars)
+	if err != nil {
+		return "", fmt.Errorf("%s: %w", scope, err)
+	}
+	if validateFS {
+		if err := validateSpillHostDirRoot(scope, firstRoot, expanded); err != nil {
+			return "", err
+		}
+	}
+	return expanded, nil
 }
 
 func bindModuleMounts(id string, mounts []FSMount, vars map[string]string) ([]FSMount, error) {

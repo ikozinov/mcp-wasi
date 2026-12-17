@@ -6,7 +6,7 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/ikozinov/mcp-wasi/internal/abi"
+	"github.com/ikozinov/mcp-wasi/pkg/abi"
 )
 
 func TestMiddlewareABIRoundTrip(t *testing.T) {

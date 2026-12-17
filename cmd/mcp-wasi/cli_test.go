@@ -10,8 +10,8 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/ikozinov/mcp-wasi/internal/policy"
 	"github.com/ikozinov/mcp-wasi/internal/testutil"
+	"github.com/ikozinov/mcp-wasi/pkg/policy"
 )
 
 func TestCLIKeygenPackVerifyCycle(t *testing.T) {

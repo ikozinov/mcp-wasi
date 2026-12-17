@@ -6,8 +6,8 @@ import (
 	"net/url"
 	"strings"
 
-	"github.com/ikozinov/mcp-wasi/internal/abi"
-	"github.com/ikozinov/mcp-wasi/internal/bundle"
+	"github.com/ikozinov/mcp-wasi/pkg/abi"
+	"github.com/ikozinov/mcp-wasi/pkg/bundle"
 )
 
 // CheckCapabilities validates that every capability requested by manifest is granted by mod.

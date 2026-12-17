@@ -23,8 +23,8 @@ import (
 	"github.com/mark3labs/mcp-go/client/transport"
 	"github.com/mark3labs/mcp-go/mcp"
 
-	"github.com/ikozinov/mcp-wasi/internal/bundle"
 	"github.com/ikozinov/mcp-wasi/internal/testutil"
+	"github.com/ikozinov/mcp-wasi/pkg/bundle"
 )
 
 func packMiddlewareBundleE2E(

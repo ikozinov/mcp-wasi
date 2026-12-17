@@ -12,7 +12,7 @@ import (
 
 	"gopkg.in/yaml.v3"
 
-	"github.com/ikozinov/mcp-wasi/internal/abi"
+	"github.com/ikozinov/mcp-wasi/pkg/abi"
 )
 
 const (
@@ -504,9 +504,14 @@ func validateArgMatchRule(prefix string, r ArgMatchRule) error {
 	return nil
 }
 
-// ApplyEagerInitOverride switches all configured middlewares to eager init mode
+// ApplyEagerInitOverride switches all configured modules and middlewares to eager init mode
 // (e.g. via CLI --eager-init for CI and humanless agent loops).
 func (p *Policy) ApplyEagerInitOverride() {
+	p.Defaults.EffectiveInitMode = ModuleInitModeEager
+	for id, mod := range p.Modules {
+		mod.EffectiveLimits.InitMode = ModuleInitModeEager
+		p.Modules[id] = mod
+	}
 	p.Defaults.EffectiveMiddleware.InitMode = MiddlewareInitModeEager
 	for id, def := range p.Middlewares {
 		def.EffectiveLimits.InitMode = MiddlewareInitModeEager

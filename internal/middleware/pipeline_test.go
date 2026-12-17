@@ -11,24 +11,25 @@ import (
 	"testing"
 	"time"
 
-	"github.com/ikozinov/mcp-wasi/internal/abi"
 	"github.com/ikozinov/mcp-wasi/internal/middleware"
-	"github.com/ikozinov/mcp-wasi/internal/policy"
 	"github.com/ikozinov/mcp-wasi/internal/testutil"
+	"github.com/ikozinov/mcp-wasi/pkg/abi"
+	pkgmw "github.com/ikozinov/mcp-wasi/pkg/middleware"
+	"github.com/ikozinov/mcp-wasi/pkg/policy"
 )
 
 type recordingAuditSink struct {
 	mu     sync.Mutex
-	events []middleware.AuditEvent
+	events []pkgmw.AuditEvent
 }
 
-func (r *recordingAuditSink) Record(_ context.Context, ev middleware.AuditEvent) {
+func (r *recordingAuditSink) Record(_ context.Context, ev pkgmw.AuditEvent) {
 	r.mu.Lock()
 	r.events = append(r.events, ev)
 	r.mu.Unlock()
 }
 
-func (r *recordingAuditSink) snapshot() []middleware.AuditEvent {
+func (r *recordingAuditSink) snapshot() []pkgmw.AuditEvent {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	return slices.Clone(r.events)
@@ -38,12 +39,12 @@ type fakeApprovalHandler struct {
 	approve bool
 	code    string
 	msg     string
-	calls   []middleware.ApprovalRequest
+	calls   []pkgmw.ApprovalRequest
 }
 
-func (f *fakeApprovalHandler) RequestApproval(_ context.Context, req middleware.ApprovalRequest) (middleware.ApprovalDecision, error) {
+func (f *fakeApprovalHandler) RequestApproval(_ context.Context, req pkgmw.ApprovalRequest) (pkgmw.ApprovalDecision, error) {
 	f.calls = append(f.calls, req)
-	return middleware.ApprovalDecision{
+	return pkgmw.ApprovalDecision{
 		Approved: f.approve,
 		Code:     f.code,
 		Message:  f.msg,
@@ -82,7 +83,7 @@ type fakeSpillStore struct {
 	calls int
 }
 
-func (f *fakeSpillStore) Spill(_ context.Context, req middleware.SpillRequest) (abi.CallToolResponse, error) {
+func (f *fakeSpillStore) Spill(_ context.Context, req pkgmw.SpillRequest) (abi.CallToolResponse, error) {
 	f.calls++
 	return abi.CallToolResponse{
 		Content: []abi.ContentBlock{{Type: "text", Text: "spilled:" + req.CallID}},

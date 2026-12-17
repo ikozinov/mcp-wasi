@@ -10,9 +10,9 @@ import (
 	"testing"
 	"time"
 
-	"github.com/ikozinov/mcp-wasi/internal/abi"
-	"github.com/ikozinov/mcp-wasi/internal/bundle"
-	"github.com/ikozinov/mcp-wasi/internal/policy"
+	"github.com/ikozinov/mcp-wasi/pkg/abi"
+	"github.com/ikozinov/mcp-wasi/pkg/bundle"
+	"github.com/ikozinov/mcp-wasi/pkg/policy"
 )
 
 func TestMatchDomain(t *testing.T) {
@@ -940,6 +940,200 @@ pipeline:
 					t.Fatalf("expected error containing %q, got: %v", tc.wantSub, pErr)
 				}
 			})
+		}
+	})
+}
+
+func TestParseBytesCloneBindPathVarsAndModuleInitLimits(t *testing.T) {
+	t.Parallel()
+	dir := t.TempDir()
+	_, pubPath, err := bundle.GenerateKeyPair(dir, "k1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	workA := filepath.Join(dir, "work-a")
+	workASub := filepath.Join(workA, "sub")
+	workB := filepath.Join(dir, "work-b")
+	workBSub := filepath.Join(workB, "sub")
+	if mkErr := os.MkdirAll(workASub, 0o750); mkErr != nil {
+		t.Fatal(mkErr)
+	}
+	if mkErr := os.MkdirAll(workBSub, 0o750); mkErr != nil {
+		t.Fatal(mkErr)
+	}
+
+	raw := fmt.Sprintf(`version: "1"
+trusted_keys:
+  k1:
+    algorithm: ed25519
+    public_key_file: %q
+defaults:
+  init_mode: "lazy"
+  idle_timeout: "5m"
+modules:
+  sandbox:
+    bundle: "mod.mcpw"
+    config:
+      ENDPOINT:
+        value: "${WORK_DIR}/api"
+    secrets:
+      TOKEN:
+        from_provider: "${WORK_DIR}_TOK"
+    http:
+      allowed_domains:
+        - "api.example.com"
+    fs:
+      mounts:
+        - host_path: "${WORK_DIR}"
+          guest_path: "/work"
+          mode: "rw"
+        - host_path: "${WORK_DIR}/sub"
+          guest_path: "/sub"
+          mode: "ro"
+  eager_mod:
+    bundle: "eager.mcpw"
+    limits:
+      init_mode: "eager"
+      idle_timeout: "0s"
+`, pubPath)
+
+	t.Run("ParseBytes fails closed on unresolved path var without SkipMountHostCheck", func(t *testing.T) {
+		if _, pErr := policy.ParseBytes([]byte(raw), dir, policy.LoadOptions{}); pErr == nil || !strings.Contains(pErr.Error(), "unresolved path variable") {
+			t.Fatalf("expected unresolved path variable error, got: %v", pErr)
+		}
+	})
+
+	t.Run("ParseBytes with PathVars binds mounts directly", func(t *testing.T) {
+		pol, pErr := policy.ParseBytes([]byte(raw), dir, policy.LoadOptions{
+			PathVars: map[string]string{"WORK_DIR": workA},
+		})
+		if pErr != nil {
+			t.Fatalf("ParseBytes with PathVars: %v", pErr)
+		}
+		if pol.Modules["sandbox"].FS.Mounts[0].HostPath != workA {
+			t.Fatalf("expected bound mount %q, got %q", workA, pol.Modules["sandbox"].FS.Mounts[0].HostPath)
+		}
+		if pol.Modules["sandbox"].FS.Mounts[1].HostPath != workASub {
+			t.Fatalf("expected bound sub mount %q, got %q", workASub, pol.Modules["sandbox"].FS.Mounts[1].HostPath)
+		}
+	})
+
+	t.Run("Clone, BindPathVars isolation, non-mount injection guard, and init_mode/idle_timeout", func(t *testing.T) {
+		basePol, pErr := policy.ParseBytes([]byte(raw), dir, policy.LoadOptions{SkipMountHostCheck: true})
+		if pErr != nil {
+			t.Fatalf("ParseBytes(SkipMountHostCheck): %v", pErr)
+		}
+		if basePol.Defaults.EffectiveInitMode != policy.ModuleInitModeLazy || basePol.Defaults.IdleTimeoutDuration != 5*time.Minute {
+			t.Fatalf("unexpected defaults init/idle: %+v", basePol.Defaults)
+		}
+		sb := basePol.Modules["sandbox"]
+		if sb.EffectiveLimits.InitMode != policy.ModuleInitModeLazy || sb.EffectiveLimits.IdleTimeout != 5*time.Minute {
+			t.Fatalf("unexpected sandbox limits: %+v", sb.EffectiveLimits)
+		}
+		eg := basePol.Modules["eager_mod"]
+		if eg.EffectiveLimits.InitMode != policy.ModuleInitModeEager || eg.EffectiveLimits.IdleTimeout != 0 {
+			t.Fatalf("unexpected eager_mod limits: %+v", eg.EffectiveLimits)
+		}
+
+		// BindPathVars clones without mutating basePol.
+		polA, errA := basePol.BindPathVars(map[string]string{"WORK_DIR": workA})
+		if errA != nil {
+			t.Fatalf("BindPathVars A: %v", errA)
+		}
+		polB, errB := basePol.BindPathVars(map[string]string{"WORK_DIR": workB})
+		if errB != nil {
+			t.Fatalf("BindPathVars B: %v", errB)
+		}
+		if basePol.Modules["sandbox"].FS.Mounts[0].HostPath != "${WORK_DIR}" {
+			t.Fatalf("BindPathVars mutated basePol: %q", basePol.Modules["sandbox"].FS.Mounts[0].HostPath)
+		}
+		if polA.Modules["sandbox"].FS.Mounts[0].HostPath != workA {
+			t.Fatalf("unexpected polA mount: %q", polA.Modules["sandbox"].FS.Mounts[0].HostPath)
+		}
+		if polB.Modules["sandbox"].FS.Mounts[0].HostPath != workB {
+			t.Fatalf("unexpected polB mount: %q", polB.Modules["sandbox"].FS.Mounts[0].HostPath)
+		}
+
+		// Placeholders in config/secrets/bundle/domains are never substituted.
+		if polA.Modules["sandbox"].Config["ENDPOINT"].Value != "${WORK_DIR}/api" {
+			t.Fatalf("BindPathVars must not expand config values, got %q", polA.Modules["sandbox"].Config["ENDPOINT"].Value)
+		}
+		if polA.Modules["sandbox"].Secrets["TOKEN"].FromProvider != "${WORK_DIR}_TOK" {
+			t.Fatalf("BindPathVars must not expand secret keys, got %q", polA.Modules["sandbox"].Secrets["TOKEN"].FromProvider)
+		}
+
+		// Clone isolation + ApplyEagerInitOverride.
+		cloned := polA.Clone()
+		cloned.ApplyEagerInitOverride()
+		if cloned.Defaults.EffectiveInitMode != policy.ModuleInitModeEager || cloned.Modules["sandbox"].EffectiveLimits.InitMode != policy.ModuleInitModeEager {
+			t.Fatal("ApplyEagerInitOverride did not switch modules to eager")
+		}
+		if polA.Modules["sandbox"].EffectiveLimits.InitMode != policy.ModuleInitModeLazy {
+			t.Fatal("Clone did not isolate EffectiveLimits from ApplyEagerInitOverride")
+		}
+	})
+
+	t.Run("BindPathVars rejects missing var, traversal, and missing dir", func(t *testing.T) {
+		pol, pErr := policy.ParseBytes([]byte(raw), dir, policy.LoadOptions{SkipMountHostCheck: true})
+		if pErr != nil {
+			t.Fatal(pErr)
+		}
+		if _, err := pol.BindPathVars(map[string]string{}); err == nil || !strings.Contains(err.Error(), "unresolved") {
+			t.Fatalf("expected unresolved error, got: %v", err)
+		}
+		if _, err := pol.BindPathVars(map[string]string{"WORK_DIR": filepath.Join(dir, "does-not-exist")}); err == nil {
+			t.Fatal("expected error for non-existent directory")
+		}
+
+		traversalRaw := fmt.Sprintf(`version: "1"
+trusted_keys:
+  k1:
+    algorithm: ed25519
+    public_key_file: %q
+modules:
+  sandbox:
+    bundle: "mod.mcpw"
+    fs:
+      mounts:
+        - host_path: "${WORK_DIR}/../escape"
+          guest_path: "/work"
+          mode: "rw"
+`, pubPath)
+		travPol, tErr := policy.ParseBytes([]byte(traversalRaw), dir, policy.LoadOptions{SkipMountHostCheck: true})
+		if tErr != nil {
+			t.Fatal(tErr)
+		}
+		if _, err := travPol.BindPathVars(map[string]string{"WORK_DIR": workA}); err == nil || !strings.Contains(err.Error(), "traversal") {
+			t.Fatalf("expected traversal rejection, got: %v", err)
+		}
+	})
+
+	t.Run("rejects invalid init_mode and negative idle_timeout", func(t *testing.T) {
+		badInit := fmt.Sprintf(`version: "1"
+trusted_keys:
+  k1:
+    algorithm: ed25519
+    public_key_file: %q
+defaults:
+  init_mode: "bogus"
+`, pubPath)
+		if _, err := policy.ParseBytes([]byte(badInit), dir, policy.LoadOptions{}); err == nil || !strings.Contains(err.Error(), "init_mode") {
+			t.Fatalf("expected invalid init_mode error, got: %v", err)
+		}
+
+		badIdle := fmt.Sprintf(`version: "1"
+trusted_keys:
+  k1:
+    algorithm: ed25519
+    public_key_file: %q
+modules:
+  m:
+    bundle: "m.mcpw"
+    limits:
+      idle_timeout: "-1s"
+`, pubPath)
+		if _, err := policy.ParseBytes([]byte(badIdle), dir, policy.LoadOptions{}); err == nil || !strings.Contains(err.Error(), "idle_timeout") {
+			t.Fatalf("expected invalid idle_timeout error, got: %v", err)
 		}
 	})
 }

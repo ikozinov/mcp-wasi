@@ -8,7 +8,7 @@ import (
 	"strings"
 	"sync"
 
-	"github.com/ikozinov/mcp-wasi/internal/abi"
+	"github.com/ikozinov/mcp-wasi/pkg/abi"
 )
 
 const (

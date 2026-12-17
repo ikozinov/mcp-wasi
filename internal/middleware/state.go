@@ -9,7 +9,7 @@ import (
 	"sync"
 	"time"
 
-	"github.com/ikozinov/mcp-wasi/internal/policy"
+	"github.com/ikozinov/mcp-wasi/pkg/policy"
 )
 
 var (

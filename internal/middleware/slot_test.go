@@ -8,11 +8,11 @@ import (
 	"testing"
 	"time"
 
-	"github.com/ikozinov/mcp-wasi/internal/abi"
-	"github.com/ikozinov/mcp-wasi/internal/bundle"
 	"github.com/ikozinov/mcp-wasi/internal/middleware"
-	"github.com/ikozinov/mcp-wasi/internal/policy"
 	"github.com/ikozinov/mcp-wasi/internal/testutil"
+	"github.com/ikozinov/mcp-wasi/pkg/abi"
+	"github.com/ikozinov/mcp-wasi/pkg/bundle"
+	"github.com/ikozinov/mcp-wasi/pkg/policy"
 )
 
 func packMiddlewareFile(

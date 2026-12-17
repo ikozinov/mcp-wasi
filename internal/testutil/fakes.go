@@ -10,8 +10,8 @@ import (
 	"sync"
 	"testing"
 
-	"github.com/ikozinov/mcp-wasi/internal/bundle"
-	"github.com/ikozinov/mcp-wasi/internal/provider"
+	"github.com/ikozinov/mcp-wasi/pkg/bundle"
+	"github.com/ikozinov/mcp-wasi/pkg/provider"
 )
 
 // MapProvider is an in-memory provider.Provider fake for component tests.

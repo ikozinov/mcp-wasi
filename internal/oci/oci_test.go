@@ -15,9 +15,9 @@ import (
 	"github.com/opencontainers/go-digest"
 	ocispec "github.com/opencontainers/image-spec/specs-go/v1"
 
-	"github.com/ikozinov/mcp-wasi/internal/bundle"
 	"github.com/ikozinov/mcp-wasi/internal/oci"
 	"github.com/ikozinov/mcp-wasi/internal/testutil"
+	"github.com/ikozinov/mcp-wasi/pkg/bundle"
 )
 
 func packTestHelloBundle(t *testing.T) ([]byte, *bundle.Bundle) {

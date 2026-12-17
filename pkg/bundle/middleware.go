@@ -14,7 +14,7 @@ import (
 
 	"gopkg.in/yaml.v3"
 
-	"github.com/ikozinov/mcp-wasi/internal/abi"
+	"github.com/ikozinov/mcp-wasi/pkg/abi"
 )
 
 // PackMiddlewareOptions configures building and signing a .mcpwm middleware archive.

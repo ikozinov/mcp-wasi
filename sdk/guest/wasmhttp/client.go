@@ -9,7 +9,7 @@ import (
 	"net/http"
 	"time"
 
-	"github.com/ikozinov/mcp-wasi/internal/abi"
+	"github.com/ikozinov/mcp-wasi/pkg/abi"
 	"github.com/ikozinov/mcp-wasi/sdk/guest"
 )
 

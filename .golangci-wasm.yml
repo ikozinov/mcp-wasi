@@ -85,6 +85,16 @@ linters:
               desc: "mark3labs/mcp-go is forbidden inside Wasm guest modules"
             - pkg: "github.com/tetratelabs/wazero"
               desc: "wazero is forbidden inside Wasm guest modules"
+            - pkg: "github.com/ikozinov/mcp-wasi/pkg/bundle"
+              desc: "guests must not import host packages"
+            - pkg: "github.com/ikozinov/mcp-wasi/pkg/policy"
+              desc: "guests must not import host packages"
+            - pkg: "github.com/ikozinov/mcp-wasi/pkg/provider"
+              desc: "guests must not import host packages"
+            - pkg: "github.com/ikozinov/mcp-wasi/pkg/middleware"
+              desc: "guests must not import host packages"
+            - pkg: "github.com/ikozinov/mcp-wasi/pkg/engine"
+              desc: "guests must not import host packages"
             - pkg: "github.com/ikozinov/mcp-wasi/internal/bundle"
               desc: "guests must not import internal host packages"
             - pkg: "github.com/ikozinov/mcp-wasi/internal/policy"
@@ -120,6 +130,8 @@ linters:
           files:
             - "**/examples/**"
           deny:
+            - pkg: "github.com/ikozinov/mcp-wasi/pkg/abi"
+              desc: "examples should use sdk/guest or sdk/middleware rather than pkg/abi directly"
             - pkg: "github.com/ikozinov/mcp-wasi/internal/abi"
               desc: "examples should use sdk/guest or sdk/middleware rather than internal/abi directly"
   exclusions:

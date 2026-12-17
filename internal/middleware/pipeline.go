@@ -13,9 +13,10 @@ import (
 	"sync/atomic"
 	"time"
 
-	"github.com/ikozinov/mcp-wasi/internal/abi"
-	"github.com/ikozinov/mcp-wasi/internal/policy"
 	"github.com/ikozinov/mcp-wasi/internal/updater"
+	"github.com/ikozinov/mcp-wasi/pkg/abi"
+	pkgmw "github.com/ikozinov/mcp-wasi/pkg/middleware"
+	"github.com/ikozinov/mcp-wasi/pkg/policy"
 )
 
 const (
@@ -49,10 +50,10 @@ type CallResult struct {
 // EngineConfig configures the middleware Onion Pipeline Engine.
 type EngineConfig struct {
 	Policy              *policy.Policy
-	ApprovalHandler     ApprovalHandler
-	AuditSink           AuditSink
-	ResponseCache       ResponseCache
-	WorkspaceSpillStore WorkspaceSpillStore
+	ApprovalHandler     pkgmw.ApprovalHandler
+	AuditSink           pkgmw.AuditSink
+	ResponseCache       pkgmw.ResponseCache
+	WorkspaceSpillStore pkgmw.WorkspaceSpillStore
 	Trigger             updater.UpdateTrigger
 	Logger              *slog.Logger
 }
@@ -67,10 +68,10 @@ type Engine struct {
 	steps    []pipelineStep
 	store    *StateStore
 	stateCfg policy.EffectiveStatePolicy
-	approval ApprovalHandler
-	audit    AuditSink
-	cache    ResponseCache
-	spill    WorkspaceSpillStore
+	approval pkgmw.ApprovalHandler
+	audit    pkgmw.AuditSink
+	cache    pkgmw.ResponseCache
+	spill    pkgmw.WorkspaceSpillStore
 	logger   *slog.Logger
 	callSeq  atomic.Uint64
 }
@@ -86,19 +87,19 @@ func NewEngine(ctx context.Context, cfg EngineConfig) (*Engine, error) {
 	}
 	approval := cfg.ApprovalHandler
 	if approval == nil {
-		approval = FailClosedApprovalHandler{}
+		approval = pkgmw.FailClosedApprovalHandler{}
 	}
 	audit := cfg.AuditSink
 	if audit == nil {
-		audit = SlogAuditSink{Logger: logger}
+		audit = pkgmw.SlogAuditSink{Logger: logger}
 	}
 	cache := cfg.ResponseCache
 	if cache == nil {
-		cache = NoopCache{}
+		cache = pkgmw.NoopCache{}
 	}
 	spill := cfg.WorkspaceSpillStore
 	if spill == nil {
-		spill = NoopSpillStore{Logger: logger}
+		spill = pkgmw.NoopSpillStore{Logger: logger}
 	}
 
 	e := &Engine{
@@ -384,7 +385,7 @@ type callExecutionState struct {
 	currentArgs    json.RawMessage
 	entered        []pipelineStep
 	appliedPreCall []abi.AppliedMiddleware
-	fingerprints   []StepFingerprint
+	fingerprints   []pkgmw.StepFingerprint
 	auditTags      map[string]string
 	hints          abi.MWHints
 	hasHints       bool
@@ -408,7 +409,7 @@ func (e *Engine) ExecuteCall(ctx context.Context, req CallRequest, invoker ToolI
 		sid:         sid,
 		store:       activeStore,
 		req:         req,
-		currentArgs: canonicalJSON(req.Args),
+		currentArgs: pkgmw.CanonicalJSON(req.Args),
 		auditTags:   make(map[string]string),
 		toolInfo: policy.MatchToolInfo{
 			ExposedName:     req.Tool,
@@ -445,7 +446,7 @@ func (e *Engine) runPreCallPhase(ctx context.Context, st *callExecutionState) {
 			continue
 		}
 
-		st.fingerprints = append(st.fingerprints, StepFingerprint{
+		st.fingerprints = append(st.fingerprints, pkgmw.StepFingerprint{
 			InstanceID:  step.pol.EffectiveInstanceID,
 			Fingerprint: step.mw.Fingerprint(),
 		})
@@ -510,7 +511,7 @@ func (e *Engine) handlePreCallError(
 	case policy.FailurePolicyFailOpen:
 		return false
 	case policy.FailurePolicyRequireApproval:
-		dec, appErr := e.approval.RequestApproval(ctx, ApprovalRequest{
+		dec, appErr := e.approval.RequestApproval(ctx, pkgmw.ApprovalRequest{
 			CallID:     st.callID,
 			SessionID:  st.req.SessionID,
 			InstanceID: step.pol.EffectiveInstanceID,
@@ -543,7 +544,7 @@ func (e *Engine) applyPreCallVerdict(
 	switch verdict.Action {
 	case abi.MWActionContinue:
 		if len(verdict.MutatedArgs) > 0 {
-			st.currentArgs = canonicalJSON(verdict.MutatedArgs)
+			st.currentArgs = pkgmw.CanonicalJSON(verdict.MutatedArgs)
 		}
 		st.entered = append(st.entered, step)
 		st.appliedPreCall = append(st.appliedPreCall, abi.AppliedMiddleware{
@@ -568,7 +569,7 @@ func (e *Engine) applyPreCallVerdict(
 		return true
 
 	case abi.MWActionRequireApproval:
-		dec, appErr := e.approval.RequestApproval(ctx, ApprovalRequest{
+		dec, appErr := e.approval.RequestApproval(ctx, pkgmw.ApprovalRequest{
 			CallID:     st.callID,
 			SessionID:  st.req.SessionID,
 			InstanceID: step.pol.EffectiveInstanceID,
@@ -581,7 +582,7 @@ func (e *Engine) applyPreCallVerdict(
 		})
 		if appErr == nil && dec.Approved {
 			if len(verdict.MutatedArgs) > 0 {
-				st.currentArgs = canonicalJSON(verdict.MutatedArgs)
+				st.currentArgs = pkgmw.CanonicalJSON(verdict.MutatedArgs)
 			}
 			st.entered = append(st.entered, step)
 			st.appliedPreCall = append(st.appliedPreCall, abi.AppliedMiddleware{
@@ -604,7 +605,7 @@ func (e *Engine) applyPreCallVerdict(
 func (e *Engine) invokeToolOrCache(ctx context.Context, st *callExecutionState, invoker ToolInvoker) {
 	taints := st.store.Taints(st.sid)
 	meta := mergeMetaTaints(st.req.Meta, taints)
-	st.cacheKey = BuildCacheKey(CacheKeyInput{
+	st.cacheKey = pkgmw.BuildCacheKey(pkgmw.CacheKeyInput{
 		ModuleID:         st.req.ModuleID,
 		RawTool:          st.req.RawTool,
 		Args:             st.currentArgs,
@@ -712,7 +713,7 @@ func (e *Engine) applyFinalHintsAndAudit(ctx context.Context, st *callExecutionS
 		e.cache.Set(ctx, st.cacheKey, st.resp, st.hints.TTLSeconds)
 	}
 	if st.hasHints && st.hints.SpillToWork && !st.resp.IsError {
-		spilled, err := e.spill.Spill(ctx, SpillRequest{
+		spilled, err := e.spill.Spill(ctx, pkgmw.SpillRequest{
 			CallID:    st.callID,
 			SessionID: st.req.SessionID,
 			ModuleID:  st.req.ModuleID,
@@ -731,7 +732,7 @@ func (e *Engine) applyFinalHintsAndAudit(ctx context.Context, st *callExecutionS
 	}
 
 	finalTaints := st.store.Taints(st.sid)
-	e.audit.Record(ctx, AuditEvent{
+	e.audit.Record(ctx, pkgmw.AuditEvent{
 		EventType:     "tool_call",
 		CallID:        st.callID,
 		SessionID:     st.req.SessionID,
@@ -752,7 +753,7 @@ func (e *Engine) applyFinalHintsAndAudit(ctx context.Context, st *callExecutionS
 }
 
 func (e *Engine) recordAlert(ctx context.Context, callID, sessionID, instanceID, moduleID, tool, rawTool, errMsg string) {
-	e.audit.Record(ctx, AuditEvent{
+	e.audit.Record(ctx, pkgmw.AuditEvent{
 		EventType:  "middleware_alert",
 		CallID:     callID,
 		SessionID:  sessionID,
@@ -887,7 +888,7 @@ func mergeMetaTaints(meta abi.MWCallMeta, storeTaints []string) abi.MWCallMeta {
 	return meta
 }
 
-func approvalFailureResponse(dec ApprovalDecision, err error) (abi.CallToolResponse, string) {
+func approvalFailureResponse(dec pkgmw.ApprovalDecision, err error) (abi.CallToolResponse, string) {
 	if err != nil {
 		return makeErrorToolResponse("approval handler error: " + err.Error()), abi.MWOriginApprovalRejected
 	}

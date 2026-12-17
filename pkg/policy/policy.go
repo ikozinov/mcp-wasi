@@ -20,6 +20,9 @@ const (
 	ToolsModeRO   = "ro"
 	ToolsModeRW   = "rw"
 	ToolsModeFull = "full"
+
+	ModuleInitModeEager = "eager"
+	ModuleInitModeLazy  = "lazy"
 )
 
 // Policy represents the parsed and validated host policy.yaml configuration.
@@ -49,11 +52,15 @@ type Defaults struct {
 	CallTimeout       string                 `yaml:"call_timeout"`
 	DrainTimeout      string                 `yaml:"drain_timeout"`
 	MaxHTTPResponseMB uint32                 `yaml:"max_http_response_mb"`
+	InitMode          string                 `yaml:"init_mode,omitempty"`
+	IdleTimeout       string                 `yaml:"idle_timeout,omitempty"`
 	Tools             ToolsPolicy            `yaml:"tools"`
 	Middleware        MiddlewareLimitsPolicy `yaml:"middleware,omitempty"`
 
 	CallTimeoutDuration  time.Duration             `yaml:"-"`
 	DrainTimeoutDuration time.Duration             `yaml:"-"`
+	EffectiveInitMode    string                    `yaml:"-"`
+	IdleTimeoutDuration  time.Duration             `yaml:"-"`
 	EffectiveTools       EffectiveToolsPolicy      `yaml:"-"`
 	EffectiveMiddleware  EffectiveMiddlewareLimits `yaml:"-"`
 }
@@ -147,10 +154,12 @@ type FSMount struct {
 
 // ModuleLimits overrides global defaults per module.
 type ModuleLimits struct {
-	MaxMemoryMB       uint32 `yaml:"max_memory_mb"`
-	CallTimeout       string `yaml:"call_timeout"`
-	DrainTimeout      string `yaml:"drain_timeout"`
-	MaxHTTPResponseMB uint32 `yaml:"max_http_response_mb"`
+	MaxMemoryMB       uint32  `yaml:"max_memory_mb"`
+	CallTimeout       string  `yaml:"call_timeout"`
+	DrainTimeout      string  `yaml:"drain_timeout"`
+	MaxHTTPResponseMB uint32  `yaml:"max_http_response_mb"`
+	InitMode          string  `yaml:"init_mode,omitempty"`
+	IdleTimeout       *string `yaml:"idle_timeout,omitempty"`
 }
 
 // EffectiveLimits holds resolved limits with defaults applied.
@@ -159,11 +168,14 @@ type EffectiveLimits struct {
 	CallTimeout       time.Duration
 	DrainTimeout      time.Duration
 	MaxHTTPResponseMB uint32
+	InitMode          string
+	IdleTimeout       time.Duration
 }
 
-// LoadOptions customizes policy loading validation (e.g. offline verify).
+// LoadOptions customizes policy loading validation (e.g. offline verify or path var binding).
 type LoadOptions struct {
 	SkipMountHostCheck bool
+	PathVars           map[string]string
 }
 
 // Load reads, resolves paths, and validates a policy.yaml file.
@@ -182,12 +194,18 @@ func LoadWithOptions(path string, opts LoadOptions) (*Policy, error) {
 	if err != nil {
 		return nil, fmt.Errorf("abs path %s: %w", cleanPath, err)
 	}
-	return parseWithOptions(raw, filepath.Dir(absPath), opts)
+	return ParseBytes(raw, filepath.Dir(absPath), opts)
 }
 
 // Parse parses raw YAML policy bytes, resolves relative paths against baseDir, and validates all rules.
 func Parse(data []byte, baseDir string) (*Policy, error) {
-	return parseWithOptions(data, baseDir, LoadOptions{})
+	return ParseBytes(data, baseDir, LoadOptions{})
+}
+
+// ParseBytes parses raw YAML policy bytes with options, resolves relative paths against baseDir,
+// and validates all rules.
+func ParseBytes(raw []byte, baseDir string, opts LoadOptions) (*Policy, error) {
+	return parseWithOptions(raw, baseDir, opts)
 }
 
 func parseWithOptions(data []byte, baseDir string, opts LoadOptions) (*Policy, error) {
@@ -254,6 +272,20 @@ func resolveDefaults(d *Defaults) error {
 			return fmt.Errorf("invalid defaults.drain_timeout %q", d.DrainTimeout)
 		}
 	}
+	d.EffectiveInitMode = ModuleInitModeEager
+	if mode := strings.TrimSpace(d.InitMode); mode != "" {
+		if mode != ModuleInitModeEager && mode != ModuleInitModeLazy {
+			return fmt.Errorf("invalid defaults.init_mode %q (expected eager or lazy)", d.InitMode)
+		}
+		d.EffectiveInitMode = mode
+	}
+	d.IdleTimeoutDuration = 0
+	if strings.TrimSpace(d.IdleTimeout) != "" {
+		d.IdleTimeoutDuration, err = time.ParseDuration(strings.TrimSpace(d.IdleTimeout))
+		if err != nil || d.IdleTimeoutDuration < 0 {
+			return fmt.Errorf("invalid defaults.idle_timeout %q", d.IdleTimeout)
+		}
+	}
 	effTools, err := resolveDefaultToolsPolicy(d.Tools)
 	if err != nil {
 		return err
@@ -265,6 +297,12 @@ func resolveDefaults(d *Defaults) error {
 	}
 	d.EffectiveMiddleware = effMW
 	return nil
+}
+
+// ResolveModulePolicy validates and resolves a single ModulePolicy against defaults and options.
+func ResolveModulePolicy(id string, mod ModulePolicy, defs Defaults, baseDir string, opts LoadOptions) (ModulePolicy, error) {
+	homeDir, _ := os.UserHomeDir()
+	return resolveAndValidateModule(id, mod, defs, baseDir, homeDir, opts)
 }
 
 func resolveAndValidateModule(
@@ -285,7 +323,7 @@ func resolveAndValidateModule(
 	if err := validateHTTPPolicy(id, mod.HTTP); err != nil {
 		return mod, err
 	}
-	mounts, err := validateAndResolveMounts(id, mod.FS.Mounts, baseDir, homeDir, opts.SkipMountHostCheck)
+	mounts, err := validateAndResolveMounts(id, mod.FS.Mounts, baseDir, homeDir, opts)
 	if err != nil {
 		return mod, err
 	}
@@ -297,7 +335,7 @@ func resolveAndValidateModule(
 	}
 	mod.EffectiveLimits = limits
 
-	effTools, err := resolveModuleToolsPolicy(id, mod.Tools, defs.EffectiveTools)
+	effTools, err := ResolveModuleToolsPolicy(id, mod.Tools, defs.EffectiveTools)
 	if err != nil {
 		return mod, err
 	}
@@ -359,7 +397,7 @@ func validateHTTPPolicy(id string, hp HTTPPolicy) error {
 	return nil
 }
 
-func validateAndResolveMounts(id string, mounts []FSMount, baseDir, homeDir string, skipHostCheck bool) ([]FSMount, error) {
+func validateAndResolveMounts(id string, mounts []FSMount, baseDir, homeDir string, opts LoadOptions) ([]FSMount, error) {
 	out := make([]FSMount, len(mounts))
 	for i, m := range mounts {
 		if !strings.HasPrefix(m.GuestPath, "/") || strings.Contains(m.GuestPath, "..") {
@@ -368,15 +406,9 @@ func validateAndResolveMounts(id string, mounts []FSMount, baseDir, homeDir stri
 		if m.Mode != "ro" && m.Mode != "rw" {
 			return nil, fmt.Errorf("module %q fs mount %q: mode must be ro or rw", id, m.GuestPath)
 		}
-		resolved := resolvePath(m.HostPath, baseDir, homeDir)
-		if !skipHostCheck {
-			info, err := os.Stat(resolved)
-			if err != nil {
-				return nil, fmt.Errorf("module %q fs mount %q host_path %q: %w", id, m.GuestPath, resolved, err)
-			}
-			if !info.IsDir() {
-				return nil, fmt.Errorf("module %q fs mount %q host_path %q is not a directory", id, m.GuestPath, resolved)
-			}
+		resolved, err := resolveMountHostPath(id, m, baseDir, homeDir, opts)
+		if err != nil {
+			return nil, err
 		}
 		m.HostPath = resolved
 		out[i] = m
@@ -384,12 +416,61 @@ func validateAndResolveMounts(id string, mounts []FSMount, baseDir, homeDir stri
 	return out, nil
 }
 
+func resolveMountHostPath(id string, m FSMount, baseDir, homeDir string, opts LoadOptions) (string, error) {
+	raw, deferred, err := expandRawMountPath(id, m, opts)
+	if err != nil || deferred {
+		return raw, err
+	}
+	resolved := resolvePath(raw, baseDir, homeDir)
+	if !opts.SkipMountHostCheck {
+		if err := validateExistingDir(id, m.GuestPath, resolved); err != nil {
+			return "", err
+		}
+	}
+	return resolved, nil
+}
+
+func expandRawMountPath(id string, m FSMount, opts LoadOptions) (string, bool, error) {
+	raw := m.HostPath
+	if !strings.Contains(raw, "${") {
+		return raw, false, nil
+	}
+	if len(opts.PathVars) == 0 {
+		if opts.SkipMountHostCheck {
+			return raw, true, nil
+		}
+		return "", false, fmt.Errorf("module %q fs mount %q host_path %q: unresolved path variable", id, m.GuestPath, raw)
+	}
+	expanded, err := expandMountHostPath(raw, opts.PathVars)
+	if err != nil {
+		return "", false, fmt.Errorf("module %q fs mount %q: %w", id, m.GuestPath, err)
+	}
+	return expanded, false, nil
+}
+
+func validateExistingDir(id, guestPath, hostPath string) error {
+	info, err := os.Stat(hostPath)
+	if err != nil {
+		return fmt.Errorf("module %q fs mount %q host_path %q: %w", id, guestPath, hostPath, err)
+	}
+	if !info.IsDir() {
+		return fmt.Errorf("module %q fs mount %q host_path %q is not a directory", id, guestPath, hostPath)
+	}
+	return nil
+}
+
 func resolveModuleLimits(id string, ml ModuleLimits, defs Defaults) (EffectiveLimits, error) {
+	initMode := defs.EffectiveInitMode
+	if initMode == "" {
+		initMode = ModuleInitModeEager
+	}
 	eff := EffectiveLimits{
 		MaxMemoryMB:       defs.MaxMemoryMB,
 		CallTimeout:       defs.CallTimeoutDuration,
 		DrainTimeout:      defs.DrainTimeoutDuration,
 		MaxHTTPResponseMB: defs.MaxHTTPResponseMB,
+		InitMode:          initMode,
+		IdleTimeout:       defs.IdleTimeoutDuration,
 	}
 	if ml.MaxMemoryMB > 0 {
 		eff.MaxMemoryMB = ml.MaxMemoryMB
@@ -410,6 +491,19 @@ func resolveModuleLimits(id string, ml ModuleLimits, defs Defaults) (EffectiveLi
 			return eff, fmt.Errorf("module %q: invalid drain_timeout %q", id, ml.DrainTimeout)
 		}
 		eff.DrainTimeout = d
+	}
+	if mode := strings.TrimSpace(ml.InitMode); mode != "" {
+		if mode != ModuleInitModeEager && mode != ModuleInitModeLazy {
+			return eff, fmt.Errorf("module %q: invalid init_mode %q (expected eager or lazy)", id, ml.InitMode)
+		}
+		eff.InitMode = mode
+	}
+	if ml.IdleTimeout != nil {
+		d, err := time.ParseDuration(strings.TrimSpace(*ml.IdleTimeout))
+		if err != nil || d < 0 {
+			return eff, fmt.Errorf("module %q: invalid idle_timeout %q", id, *ml.IdleTimeout)
+		}
+		eff.IdleTimeout = d
 	}
 	return eff, nil
 }

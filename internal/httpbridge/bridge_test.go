@@ -8,12 +8,12 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/ikozinov/mcp-wasi/internal/abi"
 	"github.com/ikozinov/mcp-wasi/internal/dlp"
 	"github.com/ikozinov/mcp-wasi/internal/httpbridge"
-	"github.com/ikozinov/mcp-wasi/internal/policy"
-	"github.com/ikozinov/mcp-wasi/internal/provider"
 	"github.com/ikozinov/mcp-wasi/internal/testutil"
+	"github.com/ikozinov/mcp-wasi/pkg/abi"
+	"github.com/ikozinov/mcp-wasi/pkg/policy"
+	"github.com/ikozinov/mcp-wasi/pkg/provider"
 )
 
 type hostMapTransport map[string]*testutil.RecordingHTTPServer

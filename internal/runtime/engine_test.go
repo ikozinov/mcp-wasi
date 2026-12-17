@@ -9,8 +9,8 @@ import (
 	"testing"
 	"time"
 
-	"github.com/ikozinov/mcp-wasi/internal/abi"
 	"github.com/ikozinov/mcp-wasi/internal/runtime"
+	"github.com/ikozinov/mcp-wasi/pkg/abi"
 )
 
 func loadFixture(t *testing.T, name string) []byte {

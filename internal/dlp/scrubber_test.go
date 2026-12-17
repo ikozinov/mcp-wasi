@@ -5,8 +5,8 @@ import (
 	"net/url"
 	"testing"
 
-	"github.com/ikozinov/mcp-wasi/internal/abi"
 	"github.com/ikozinov/mcp-wasi/internal/dlp"
+	"github.com/ikozinov/mcp-wasi/pkg/abi"
 )
 
 func TestScrubberVariants(t *testing.T) {

@@ -5,7 +5,7 @@ package guest
 import (
 	"errors"
 
-	"github.com/ikozinov/mcp-wasi/internal/abi"
+	"github.com/ikozinov/mcp-wasi/pkg/abi"
 )
 
 // ConfigGet is a native non-wasm stub for unit testing guest logic on the host.

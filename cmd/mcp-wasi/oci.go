@@ -12,8 +12,8 @@ import (
 	"sort"
 	"strings"
 
-	"github.com/ikozinov/mcp-wasi/internal/bundle"
 	"github.com/ikozinov/mcp-wasi/internal/oci"
+	"github.com/ikozinov/mcp-wasi/pkg/bundle"
 )
 
 const maxStdinPasswordBytes = 64 * 1024

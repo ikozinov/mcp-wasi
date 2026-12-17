@@ -8,8 +8,8 @@ import (
 	"strings"
 	"unicode"
 
-	"github.com/ikozinov/mcp-wasi/internal/abi"
-	"github.com/ikozinov/mcp-wasi/internal/bundle"
+	"github.com/ikozinov/mcp-wasi/pkg/abi"
+	"github.com/ikozinov/mcp-wasi/pkg/bundle"
 )
 
 const maxPatternLength = 128
@@ -139,7 +139,8 @@ func resolveDefaultToolsPolicy(tp ToolsPolicy) (EffectiveToolsPolicy, error) {
 	return eff, nil
 }
 
-func resolveModuleToolsPolicy(id string, tp ToolsPolicy, defs EffectiveToolsPolicy) (EffectiveToolsPolicy, error) {
+// ResolveModuleToolsPolicy validates tp and merges it on top of default tools policy defs.
+func ResolveModuleToolsPolicy(id string, tp ToolsPolicy, defs EffectiveToolsPolicy) (EffectiveToolsPolicy, error) {
 	if err := validateToolsPolicy(fmt.Sprintf("module %q tools", id), tp); err != nil {
 		return EffectiveToolsPolicy{}, err
 	}

@@ -10,7 +10,7 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/ikozinov/mcp-wasi/internal/bundle"
+	"github.com/ikozinov/mcp-wasi/pkg/bundle"
 )
 
 func packHelloBundle(t *testing.T) (bundleBytes []byte, pub ed25519.PublicKey, priv ed25519.PrivateKey) {

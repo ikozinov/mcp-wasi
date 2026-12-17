@@ -4,7 +4,7 @@ import (
 	"slices"
 	"testing"
 
-	"github.com/ikozinov/mcp-wasi/internal/abi"
+	"github.com/ikozinov/mcp-wasi/pkg/abi"
 )
 
 func TestServerGrantedScopesAndFallback(t *testing.T) {

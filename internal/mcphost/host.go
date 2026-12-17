@@ -17,12 +17,13 @@ import (
 	"github.com/mark3labs/mcp-go/mcp"
 	"github.com/mark3labs/mcp-go/server"
 
-	"github.com/ikozinov/mcp-wasi/internal/abi"
 	"github.com/ikozinov/mcp-wasi/internal/dlp"
 	"github.com/ikozinov/mcp-wasi/internal/middleware"
-	"github.com/ikozinov/mcp-wasi/internal/policy"
-	"github.com/ikozinov/mcp-wasi/internal/provider"
 	"github.com/ikozinov/mcp-wasi/internal/updater"
+	"github.com/ikozinov/mcp-wasi/pkg/abi"
+	pkgmw "github.com/ikozinov/mcp-wasi/pkg/middleware"
+	"github.com/ikozinov/mcp-wasi/pkg/policy"
+	"github.com/ikozinov/mcp-wasi/pkg/provider"
 )
 
 // Mode selects single-module execution (run) or multi-module aggregation (serve).
@@ -39,10 +40,10 @@ type Config struct {
 	Policy              *policy.Policy
 	SingleModuleID      string
 	HTTPTransport       http.RoundTripper
-	ApprovalHandler     middleware.ApprovalHandler
-	AuditSink           middleware.AuditSink
-	ResponseCache       middleware.ResponseCache
-	WorkspaceSpillStore middleware.WorkspaceSpillStore
+	ApprovalHandler     pkgmw.ApprovalHandler
+	AuditSink           pkgmw.AuditSink
+	ResponseCache       pkgmw.ResponseCache
+	WorkspaceSpillStore pkgmw.WorkspaceSpillStore
 	Logger              *slog.Logger
 }
 

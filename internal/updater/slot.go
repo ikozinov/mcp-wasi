@@ -16,14 +16,14 @@ import (
 	"sync"
 	"time"
 
-	"github.com/ikozinov/mcp-wasi/internal/abi"
-	"github.com/ikozinov/mcp-wasi/internal/bundle"
 	"github.com/ikozinov/mcp-wasi/internal/dlp"
 	"github.com/ikozinov/mcp-wasi/internal/httpbridge"
-	"github.com/ikozinov/mcp-wasi/internal/policy"
-	"github.com/ikozinov/mcp-wasi/internal/provider"
 	"github.com/ikozinov/mcp-wasi/internal/runtime"
 	"github.com/ikozinov/mcp-wasi/internal/wasmlint"
+	"github.com/ikozinov/mcp-wasi/pkg/abi"
+	"github.com/ikozinov/mcp-wasi/pkg/bundle"
+	"github.com/ikozinov/mcp-wasi/pkg/policy"
+	"github.com/ikozinov/mcp-wasi/pkg/provider"
 )
 
 // Revision represents one verified, initialized Wasm module instance.

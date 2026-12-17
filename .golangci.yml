@@ -71,7 +71,7 @@ linters:
         - pattern: 'log\.(Print|Fatal|Panic).*'
           msg: "Use injected *slog.Logger instead of standard log package."
         - pattern: 'os\.(Getenv|LookupEnv|Environ)'
-          msg: "Read configuration/secrets through internal/provider instead of os.Getenv."
+          msg: "Read configuration/secrets through pkg/provider instead of os.Getenv."
     depguard:
       rules:
         global-forbidden:
@@ -146,7 +146,7 @@ linters:
           - gocognit
           - gosec
           - errcheck
-      - path: 'internal/provider/'
+      - path: 'pkg/provider/'
         text: 'os\.(Getenv|LookupEnv|Environ)'
         linters:
           - forbidigo

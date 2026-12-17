@@ -39,20 +39,22 @@ components:
     in: internal/httpbridge
   wasmlint:
     in: internal/wasmlint
-  bundle:
-    in: internal/bundle
   oci:
     in: internal/oci
-  policy:
-    in: internal/policy
-  provider:
-    in: internal/provider
   dlp:
     in: internal/dlp
-  abi:
-    in: internal/abi
   testutil:
     in: internal/testutil
+  pkg_abi:
+    in: pkg/abi
+  pkg_bundle:
+    in: pkg/bundle
+  pkg_policy:
+    in: pkg/policy
+  pkg_provider:
+    in: pkg/provider
+  pkg_middleware:
+    in: pkg/middleware
   guest:
     in: sdk/guest
   mw_sdk:
@@ -71,19 +73,20 @@ deps:
       - runtime
       - httpbridge
       - wasmlint
-      - bundle
       - oci
-      - policy
-      - provider
       - dlp
-      - abi
+      - pkg_bundle
+      - pkg_policy
+      - pkg_provider
+      - pkg_abi
+      - pkg_middleware
       - testutil
   oci:
     mayDependOn:
       - oci
-      - bundle
+      - pkg_bundle
       - wasmlint
-      - abi
+      - pkg_abi
       - testutil
     canUse:
       - oras
@@ -92,21 +95,23 @@ deps:
       - mcphost
       - middleware
       - updater
-      - bundle
-      - policy
-      - provider
+      - pkg_bundle
+      - pkg_policy
+      - pkg_provider
+      - pkg_middleware
       - dlp
-      - abi
+      - pkg_abi
       - testutil
     canUse:
       - mcp-go
   middleware:
     mayDependOn:
       - middleware
-      - abi
-      - bundle
+      - pkg_middleware
+      - pkg_abi
+      - pkg_bundle
       - wasmlint
-      - policy
+      - pkg_policy
       - dlp
       - updater
       - testutil
@@ -118,83 +123,87 @@ deps:
       - runtime
       - httpbridge
       - wasmlint
-      - bundle
-      - policy
-      - provider
+      - pkg_bundle
+      - pkg_policy
+      - pkg_provider
       - dlp
-      - abi
+      - pkg_abi
       - testutil
   runtime:
     mayDependOn:
       - runtime
       - httpbridge
-      - policy
-      - provider
+      - pkg_policy
+      - pkg_provider
       - dlp
-      - abi
+      - pkg_abi
       - testutil
     canUse:
       - wazero
   httpbridge:
     mayDependOn:
       - httpbridge
-      - policy
-      - provider
+      - pkg_policy
+      - pkg_provider
       - dlp
-      - abi
+      - pkg_abi
       - testutil
   wasmlint:
     mayDependOn:
       - wasmlint
-      - abi
+      - pkg_abi
     canUse:
       - wazero
-  bundle:
-    mayDependOn:
-      - bundle
-      - abi
-    canUse:
-      - yaml
-  policy:
-    mayDependOn:
-      - policy
-      - bundle
-      - abi
-    canUse:
-      - yaml
-  provider:
-    mayDependOn:
-      - provider
-      - policy
-      - testutil
   dlp:
     mayDependOn:
       - dlp
-      - abi
-  abi:
-    mayDependOn:
-      - abi
+      - pkg_abi
   testutil:
     mayDependOn:
       - testutil
-      - bundle
-      - provider
-      - abi
+      - pkg_bundle
+      - pkg_provider
+      - pkg_abi
+  pkg_bundle:
+    mayDependOn:
+      - pkg_bundle
+      - pkg_abi
+    canUse:
+      - yaml
+  pkg_policy:
+    mayDependOn:
+      - pkg_policy
+      - pkg_bundle
+      - pkg_abi
+    canUse:
+      - yaml
+  pkg_provider:
+    mayDependOn:
+      - pkg_provider
+      - pkg_policy
+      - testutil
+  pkg_middleware:
+    mayDependOn:
+      - pkg_middleware
+      - pkg_abi
+  pkg_abi:
+    mayDependOn:
+      - pkg_abi
   guest:
     mayDependOn:
-      - abi
+      - pkg_abi
   mw_sdk:
     mayDependOn:
       - mw_sdk
-      - abi
+      - pkg_abi
   wasmhttp:
     mayDependOn:
       - guest
-      - abi
+      - pkg_abi
   e2e:
     mayDependOn:
-      - bundle
-      - policy
+      - pkg_bundle
+      - pkg_policy
       - testutil
     canUse:
       - mcp-go

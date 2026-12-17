@@ -17,12 +17,12 @@ import (
 	"syscall"
 	"time"
 
-	"github.com/ikozinov/mcp-wasi/internal/bundle"
 	"github.com/ikozinov/mcp-wasi/internal/mcphost"
 	"github.com/ikozinov/mcp-wasi/internal/middleware"
 	"github.com/ikozinov/mcp-wasi/internal/oci"
-	"github.com/ikozinov/mcp-wasi/internal/policy"
 	"github.com/ikozinov/mcp-wasi/internal/wasmlint"
+	"github.com/ikozinov/mcp-wasi/pkg/bundle"
+	"github.com/ikozinov/mcp-wasi/pkg/policy"
 )
 
 func main() {

@@ -4,7 +4,7 @@ import (
 	"net/http"
 	"time"
 
-	"github.com/ikozinov/mcp-wasi/internal/bundle"
+	"github.com/ikozinov/mcp-wasi/pkg/bundle"
 )
 
 const (

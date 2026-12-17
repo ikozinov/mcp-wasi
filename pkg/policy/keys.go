@@ -10,7 +10,7 @@ import (
 
 	"gopkg.in/yaml.v3"
 
-	"github.com/ikozinov/mcp-wasi/internal/bundle"
+	"github.com/ikozinov/mcp-wasi/pkg/bundle"
 )
 
 // TrustedKeySpec defines an Ed25519 public key in policy.yaml.

@@ -16,11 +16,11 @@ import (
 	"testing"
 	"time"
 
-	"github.com/ikozinov/mcp-wasi/internal/abi"
-	"github.com/ikozinov/mcp-wasi/internal/policy"
-	"github.com/ikozinov/mcp-wasi/internal/provider"
 	"github.com/ikozinov/mcp-wasi/internal/testutil"
 	"github.com/ikozinov/mcp-wasi/internal/updater"
+	"github.com/ikozinov/mcp-wasi/pkg/abi"
+	"github.com/ikozinov/mcp-wasi/pkg/policy"
+	"github.com/ikozinov/mcp-wasi/pkg/provider"
 )
 
 const helloV1Manifest = `schema_version: "1"

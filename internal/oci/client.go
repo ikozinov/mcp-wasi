@@ -26,8 +26,8 @@ import (
 	"oras.land/oras-go/v2/registry/remote/credentials"
 	"oras.land/oras-go/v2/registry/remote/errcode"
 
-	"github.com/ikozinov/mcp-wasi/internal/bundle"
 	"github.com/ikozinov/mcp-wasi/internal/wasmlint"
+	"github.com/ikozinov/mcp-wasi/pkg/bundle"
 )
 
 const (

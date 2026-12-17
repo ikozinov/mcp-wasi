@@ -2,7 +2,7 @@
 id: TASK-033
 type: Task
 title: "Embeddable SDK M1 (1/3): Public Contract Packages (pkg/abi, pkg/bundle, pkg/policy, pkg/provider, pkg/middleware)"
-status: todo
+status: done
 priority: P1
 parent_id: REQ-011
 author: ivk

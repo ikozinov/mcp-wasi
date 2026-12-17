@@ -11,7 +11,7 @@ import (
 	"time"
 
 	"github.com/ikozinov/mcp-wasi/internal/middleware"
-	"github.com/ikozinov/mcp-wasi/internal/policy"
+	"github.com/ikozinov/mcp-wasi/pkg/policy"
 )
 
 func TestStateStoreIsolationQuotasTaintsAndTTL(t *testing.T) {

@@ -5,7 +5,7 @@ import (
 	"fmt"
 	"log/slog"
 
-	"github.com/ikozinov/mcp-wasi/internal/policy"
+	"github.com/ikozinov/mcp-wasi/pkg/policy"
 )
 
 // ChainProvider queries ordered providers until one finds the requested key.
@@ -28,10 +28,22 @@ func NewChainProvider(logger *slog.Logger, providers ...Provider) *ChainProvider
 // BuildFromPolicy instantiates configured providers from policy.yaml.
 // When specs is empty, it defaults to a single host EnvProvider.
 func BuildFromPolicy(specs []policy.ProviderSpec, logger *slog.Logger) (*ChainProvider, error) {
-	if len(specs) == 0 {
-		return NewChainProvider(logger, NewEnvProvider("host-env", "")), nil
+	return BuildWithExtras(specs, nil, logger)
+}
+
+// BuildWithExtras instantiates a ChainProvider placing extra host-supplied providers
+// ahead of the providers declared in policy.yaml (or the default EnvProvider if specs is empty).
+func BuildWithExtras(specs []policy.ProviderSpec, extras []Provider, logger *slog.Logger) (*ChainProvider, error) {
+	providers := make([]Provider, 0, len(extras)+max(len(specs), 1))
+	for _, ex := range extras {
+		if ex != nil {
+			providers = append(providers, ex)
+		}
 	}
-	providers := make([]Provider, 0, len(specs))
+	if len(specs) == 0 {
+		providers = append(providers, NewEnvProvider("host-env", ""))
+		return NewChainProvider(logger, providers...), nil
+	}
 	for _, spec := range specs {
 		switch spec.Type {
 		case "env":

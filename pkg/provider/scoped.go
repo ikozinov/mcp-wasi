@@ -4,7 +4,7 @@ import (
 	"context"
 	"fmt"
 
-	"github.com/ikozinov/mcp-wasi/internal/policy"
+	"github.com/ikozinov/mcp-wasi/pkg/policy"
 )
 
 // ScopedResolver enforces per-module isolation over ChainProvider and handles

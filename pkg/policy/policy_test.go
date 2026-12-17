@@ -1137,3 +1137,120 @@ modules:
 		}
 	})
 }
+
+func TestDiffCapabilitiesStructured(t *testing.T) {
+	t.Parallel()
+
+	fullManifest := bundle.Manifest{
+		SchemaVersion: "1",
+		Kind:          bundle.KindTool,
+		Name:          "plugin-x",
+		Version:       "1.2.0",
+		ABIVersion:    1,
+		Capabilities: bundle.Capabilities{
+			HTTP: bundle.HTTPCapability{
+				Domains:          []string{"api.github.com", "*.slack.com"},
+				DomainFromConfig: []string{"ENTERPRISE_URL"},
+				AuthProfiles:     []string{"gh_bearer"},
+			},
+			Config: bundle.ConfigCapability{
+				Required: []string{"ENTERPRISE_URL"},
+			},
+			Secrets: bundle.SecretsCapability{
+				ExposeToGuest: []string{"WEBHOOK_SECRET"},
+			},
+			FS: bundle.FSCapability{
+				Mounts: []bundle.FSMountCapability{
+					{GuestPath: "/work", Mode: "rw"},
+					{GuestPath: "/cache", Mode: "ro", Optional: true},
+				},
+			},
+			Tools: bundle.ToolsCapability{
+				Scopes: []string{"repo:write", "repo:read"},
+			},
+		},
+	}
+
+	grantedMod := policy.ModulePolicy{
+		Config: map[string]policy.ConfigSpec{
+			"ENTERPRISE_URL": {Value: "https://git.corp.local"},
+		},
+		Secrets: map[string]policy.SecretSpec{
+			"WEBHOOK_SECRET": {FromProvider: "WH_SEC", ExposeToGuest: true},
+		},
+		HTTP: policy.HTTPPolicy{
+			AllowedDomains: []string{"api.github.com", "*.slack.com", "git.corp.local"},
+			AuthProfiles: map[string]policy.AuthProfile{
+				"gh_bearer": {Type: "bearer", TokenSecret: "GH_TOK", AllowedDomains: []string{"api.github.com"}},
+			},
+		},
+		FS: policy.FSPolicy{
+			Mounts: []policy.FSMount{{HostPath: "/tmp/w", GuestPath: "/work", Mode: "rw"}},
+		},
+		EffectiveTools: policy.EffectiveToolsPolicy{
+			AllowedScopes: []string{"read", "*:read", "write", "*:write"},
+		},
+	}
+
+	t.Run("new install against empty ModulePolicy reports all required capabilities", func(t *testing.T) {
+		diff := policy.DiffCapabilities(fullManifest, policy.ModulePolicy{})
+		if !diff.HasEscalations {
+			t.Fatal("expected HasEscalations=true against empty policy")
+		}
+		if !slices.Equal(diff.AddedHTTPDomains, []string{"*.slack.com", "api.github.com"}) {
+			t.Fatalf("unexpected AddedHTTPDomains: %v", diff.AddedHTTPDomains)
+		}
+		if !slices.Equal(diff.AddedDomainFromConfig, []string{"ENTERPRISE_URL"}) {
+			t.Fatalf("unexpected AddedDomainFromConfig: %v", diff.AddedDomainFromConfig)
+		}
+		if !slices.Equal(diff.AddedAuthProfiles, []string{"gh_bearer"}) {
+			t.Fatalf("unexpected AddedAuthProfiles: %v", diff.AddedAuthProfiles)
+		}
+		if !slices.Equal(diff.AddedRequiredConfig, []string{"ENTERPRISE_URL"}) {
+			t.Fatalf("unexpected AddedRequiredConfig: %v", diff.AddedRequiredConfig)
+		}
+		if !slices.Equal(diff.AddedExposedSecrets, []string{"WEBHOOK_SECRET"}) {
+			t.Fatalf("unexpected AddedExposedSecrets: %v", diff.AddedExposedSecrets)
+		}
+		if len(diff.AddedFSMounts) != 1 || diff.AddedFSMounts[0].GuestPath != "/work" || diff.AddedFSMounts[0].Mode != "rw" {
+			t.Fatalf("unexpected AddedFSMounts: %+v", diff.AddedFSMounts)
+		}
+		if !slices.Equal(diff.AddedToolScopes, []string{"repo:read", "repo:write"}) {
+			t.Fatalf("unexpected AddedToolScopes: %v", diff.AddedToolScopes)
+		}
+	})
+
+	t.Run("update without escalations yields HasEscalations=false", func(t *testing.T) {
+		diff := policy.DiffCapabilities(fullManifest, grantedMod)
+		if diff.HasEscalations {
+			t.Fatalf("expected no escalations, got: %+v", diff)
+		}
+	})
+
+	t.Run("detects ro->rw mount upgrade, new scope, new domain, and invalid entries", func(t *testing.T) {
+		roMod := grantedMod
+		roMod.FS.Mounts = []policy.FSMount{{HostPath: "/tmp/w", GuestPath: "/work", Mode: "ro"}}
+		roMod.EffectiveTools = policy.DefaultEffectiveToolsPolicy()
+
+		man := fullManifest
+		man.Capabilities.HTTP.Domains = append(slices.Clone(man.Capabilities.HTTP.Domains), "evil.com", "bad:host")
+		man.Capabilities.Tools.Scopes = append(slices.Clone(man.Capabilities.Tools.Scopes), "*:bad")
+
+		diff := policy.DiffCapabilities(man, roMod)
+		if !diff.HasEscalations {
+			t.Fatal("expected HasEscalations=true")
+		}
+		if !slices.Equal(diff.AddedHTTPDomains, []string{"evil.com"}) {
+			t.Fatalf("unexpected AddedHTTPDomains: %v", diff.AddedHTTPDomains)
+		}
+		if len(diff.AddedFSMounts) != 1 || diff.AddedFSMounts[0].Mode != "rw" {
+			t.Fatalf("expected /work rw mount escalation, got: %+v", diff.AddedFSMounts)
+		}
+		if !slices.Equal(diff.AddedToolScopes, []string{"repo:write"}) {
+			t.Fatalf("expected repo:write in AddedToolScopes, got: %v", diff.AddedToolScopes)
+		}
+		if !slices.Equal(diff.InvalidEntries, []string{"*:bad", "bad:host"}) {
+			t.Fatalf("unexpected InvalidEntries: %v", diff.InvalidEntries)
+		}
+	})
+}

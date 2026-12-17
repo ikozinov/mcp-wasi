@@ -359,6 +359,83 @@ func (s *ModuleSlot) EnsureLatest(ctx context.Context) error {
 	return nil
 }
 
+// HotSwapBytes verifies bundleBytes (and optional updatedPolicy), shadow-probes
+// the new revision, optionally persists it via bundle.WriteAtomic if BundlePath is set,
+// and atomically swaps the active revision with graceful drain (keep-previous on error).
+func (s *ModuleSlot) HotSwapBytes(
+	ctx context.Context,
+	bundleBytes []byte,
+	updatedPolicy *policy.ModulePolicy,
+	updatedResolver *provider.ScopedResolver,
+	updatedScrubber *dlp.Scrubber,
+) (bool, error) {
+	s.updateMu.Lock()
+	defer s.updateMu.Unlock()
+
+	s.mu.RLock()
+	closed := s.closed
+	oldRev := s.active
+	candPol := s.cfg.Policy
+	candRes := s.cfg.Resolver
+	candScrub := s.cfg.Scrubber
+	targetPath := s.cfg.BundlePath
+	s.mu.RUnlock()
+
+	if closed || oldRev == nil {
+		return false, errors.New("module slot is not initialized")
+	}
+	if updatedPolicy != nil {
+		candPol = *updatedPolicy
+		candRes = updatedResolver
+		candScrub = updatedScrubber
+		if candPol.Bundle != "" {
+			targetPath = candPol.Bundle
+		}
+	}
+
+	newRev, stage, err := s.loadRevisionWithConfig(ctx, bundleBytes, true, candPol, candRes, candScrub)
+	if err != nil {
+		return false, fmt.Errorf("hot-swap %s failed at %s: %w", s.cfg.ModuleID, stage, err)
+	}
+
+	var newStamp FileStamp
+	if targetPath != "" {
+		if writeErr := bundle.WriteAtomic(targetPath, bundleBytes); writeErr != nil {
+			closeCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+			_ = newRev.closeModule(closeCtx)
+			cancel()
+			return false, fmt.Errorf("persist hot-swapped bundle %s: %w", targetPath, writeErr)
+		}
+		if st, _, stErr := s.cfg.Trigger.HasChanged(targetPath, FileStamp{}); stErr == nil {
+			newStamp = st
+		}
+	}
+
+	s.mu.Lock()
+	s.active = newRev
+	s.cfg.Policy = candPol
+	s.cfg.Resolver = candRes
+	s.cfg.Scrubber = candScrub
+	s.cfg.BundlePath = targetPath
+	s.lastStamp = newStamp
+	s.lastRejectedSHA256 = ""
+	s.mu.Unlock()
+
+	s.logger.InfoContext(ctx, "hot-swapped module revision",
+		"module", s.cfg.ModuleID,
+		"from_version", oldRev.Manifest.Version,
+		"to_version", newRev.Manifest.Version,
+		"bundle_sha256", newRev.BundleSHA256,
+	)
+
+	s.drainRevisionAsync(ctx, oldRev)
+	catalogChanged := newRev.DescribeHash != oldRev.DescribeHash
+	if catalogChanged && s.cfg.OnToolsChanged != nil {
+		s.cfg.OnToolsChanged(s.cfg.ModuleID, newRev.Describe)
+	}
+	return catalogChanged, nil
+}
+
 func (s *ModuleSlot) loadRevision(ctx context.Context, bundleBytes []byte, forceProbe bool) (*Revision, string, error) {
 	return s.loadRevisionWithConfig(ctx, bundleBytes, forceProbe, s.cfg.Policy, s.cfg.Resolver, s.cfg.Scrubber)
 }

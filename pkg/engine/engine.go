@@ -125,6 +125,8 @@ type Engine struct {
 	httpTrans http.RoundTripper
 	mwEngine  *internalmw.Engine
 
+	updateMu sync.Mutex
+
 	mu          sync.RWMutex
 	closing     bool
 	slots       []managedSlot

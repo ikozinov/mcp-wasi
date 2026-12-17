@@ -198,6 +198,7 @@ deps:
       - updater
       - dlp
       - runtime
+      - wasmlint
       - testutil
   pkg_abi:
     mayDependOn:

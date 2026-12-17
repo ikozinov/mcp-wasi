@@ -1,7 +1,7 @@
 ---
 type: ADR
 title: "ADR-010: Встраиваемый Go Runtime SDK (pkg/engine), транспорт-независимый хост, ленивые .mcpw с idle_timeout, нативные Go-тулы и рестарт-устойчивый Async HITL"
-status: proposed
+status: accepted
 created_at: 2026-12-17
 updated_at: 2026-12-17
 tags: [adr, sdk, embed, engine, wazero, lazy-init, hitl, capdiff, hot-register, architecture]

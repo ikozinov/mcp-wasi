@@ -204,6 +204,36 @@ func (e *Engine) EnsureAllLatest(ctx context.Context) bool {
 	return filterChanged
 }
 
+// HotSwapMiddlewareBytes atomically validates and swaps all pipeline slots matching middlewareID.
+func (e *Engine) HotSwapMiddlewareBytes(ctx context.Context, middlewareID string, bundleBytes []byte) (bool, error) {
+	var matching []*MiddlewareSlot
+	for _, s := range e.steps {
+		if s.pol.Middleware != middlewareID {
+			continue
+		}
+		slot, ok := s.mw.(*MiddlewareSlot)
+		if !ok {
+			return false, fmt.Errorf("middleware %q step %q is not a .mcpwm bundle slot", middlewareID, s.pol.EffectiveInstanceID)
+		}
+		matching = append(matching, slot)
+	}
+	if len(matching) == 0 {
+		return false, fmt.Errorf("no active pipeline steps use middleware %q", middlewareID)
+	}
+
+	filterChanged := false
+	for _, slot := range matching {
+		fc, err := slot.HotSwapBytes(ctx, bundleBytes)
+		if err != nil {
+			return false, err
+		}
+		if fc {
+			filterChanged = true
+		}
+	}
+	return filterChanged, nil
+}
+
 // CleanupSession deletes all middleware state and taints for sessionID.
 func (e *Engine) CleanupSession(sessionID string) {
 	if sessionID != "" {

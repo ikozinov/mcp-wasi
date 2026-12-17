@@ -229,6 +229,55 @@ func (s *MiddlewareSlot) EnsureLatest(ctx context.Context) (bool, error) {
 	return hasHookInSet(oldRev.hookSet, abi.MWHookFilterTools) || hasHookInSet(newRev.hookSet, abi.MWHookFilterTools), nil
 }
 
+// HotSwapBytes verifies bundleBytes, shadow-warms the new pool, optionally persists
+// via bundle.WriteAtomic if BundlePath is configured, and swaps atomically (keep-previous on error).
+func (s *MiddlewareSlot) HotSwapBytes(ctx context.Context, bundleBytes []byte) (bool, error) {
+	s.updateMu.Lock()
+	defer s.updateMu.Unlock()
+
+	s.mu.RLock()
+	closed := s.closed
+	oldRev := s.active
+	targetPath := s.cfg.BundlePath
+	s.mu.RUnlock()
+
+	if closed || oldRev == nil {
+		return false, errors.New("middleware slot is not initialized")
+	}
+
+	newRev, stage, err := s.loadRevision(ctx, bundleBytes, true)
+	if err != nil {
+		return false, fmt.Errorf("middleware hot-swap %s failed at %s: %w", s.cfg.InstanceID, stage, err)
+	}
+
+	var newStamp updater.FileStamp
+	if targetPath != "" {
+		if writeErr := bundle.WriteAtomic(targetPath, bundleBytes); writeErr != nil {
+			_ = newRev.pool.DrainAndClose(context.WithoutCancel(ctx), time.Second)
+			return false, fmt.Errorf("persist hot-swapped middleware bundle %s: %w", targetPath, writeErr)
+		}
+		if st, _, stErr := s.cfg.Trigger.HasChanged(targetPath, updater.FileStamp{}); stErr == nil {
+			newStamp = st
+		}
+	}
+
+	s.mu.Lock()
+	s.active = newRev
+	s.lastStamp = newStamp
+	s.lastRejectedSHA256 = ""
+	s.mu.Unlock()
+
+	s.logger.InfoContext(ctx, "middleware hot-swapped",
+		"instance_id", s.cfg.InstanceID,
+		"from_version", oldRev.manifest.Version,
+		"to_version", newRev.manifest.Version,
+		"bundle_sha256", newRev.bundleSHA256,
+	)
+
+	s.drainRevisionAsync(ctx, oldRev)
+	return hasHookInSet(oldRev.hookSet, abi.MWHookFilterTools) || hasHookInSet(newRev.hookSet, abi.MWHookFilterTools), nil
+}
+
 func (s *MiddlewareSlot) loadRevision(ctx context.Context, bundleBytes []byte, warmup bool) (*mwRevision, string, error) {
 	b, err := bundle.OpenAndVerifyMiddleware(bundleBytes, s.cfg.TrustedKeys)
 	if err != nil {

@@ -2,7 +2,7 @@
 id: TASK-037
 type: Task
 title: "Embeddable SDK M2 (2/2): Structured policy.DiffCapabilities & Dynamic Hot-Register / Hot-Swap in pkg/engine"
-status: todo
+status: done
 priority: P1
 parent_id: REQ-011
 author: ivk

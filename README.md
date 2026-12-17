@@ -269,3 +269,28 @@ res := eng.CallTool(ctx, engine.CallRequest{
     Arguments: json.RawMessage(`{"name":"Agent"}`),
 })
 ```
+
+
+### Deferred Tool Discovery (`search_tools` + `call_tool`)
+
+When connecting many modules (40–100+ tools), enable `discovery` in `policy.yaml` to keep `tools[]` small and Prompt Cache stable:
+
+```yaml
+discovery:
+  enabled: true
+  pinned_tools:
+    - "quickjs_*"      # hot tools stay directly exposed
+  default_limit: 5
+  max_limit: 20
+
+modules:
+  gitlab:
+    bundle: "./dist/gitlab-mcp.mcpw"
+    keywords: ["мердж", "репозиторий", "pull request"]
+    tool_keywords:
+      get_merge_request_diffs: ["diff", "дифф", "изменения"]
+```
+
+- `ListTools` / MCP `tools/list` exposes only `pinned_tools` plus the reserved meta-tools `search_tools` and `call_tool` (whose `description` includes a 1-line summary of authorized deferred modules for the session).
+- `search_tools` runs a zero-dependency Unicode BM25 + exact/glob/prefix search strictly over tools permitted by `REQ-006` scopes and `REQ-007` `filter_tools`, returning full `input_schema` definitions directly.
+- `call_tool` proxies invocations into `Engine.CallTool` with zero security bypass (`kill_switch`, `mw-sqlguard`, `mw-dry-run`, Async HITL `PendingApproval`/`ApprovalGrant`) and blocks recursive meta-tool calls.

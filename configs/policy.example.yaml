@@ -11,6 +11,14 @@ providers:
   - type: "env"
     name: "host-env"
 
+# Deferred Tool Discovery (proxy mode with search_tools + call_tool, REQ-012)
+# discovery:
+#   enabled: true
+#   pinned_tools:
+#     - "hello_*"
+#   default_limit: 5
+#   max_limit: 20
+
 defaults:
   max_memory_mb: 128
   call_timeout: "60s"
@@ -164,6 +172,11 @@ modules:
     bundle: "../dist/gitlab-mcp.mcpw"
     enabled: true
     tool_prefix: "gitlab_"
+    # Optional lexical search enrichment (no Wasm rebuild required):
+    # tags: ["git", "code"]
+    # keywords: ["мердж", "репозиторий", "pull request"]
+    # tool_keywords:
+    #   get_merge_request_diffs: ["diff", "дифф", "изменения"]
 
     config:
       GITLAB_API_URL:

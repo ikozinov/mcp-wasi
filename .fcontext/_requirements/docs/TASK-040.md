@@ -2,7 +2,7 @@
 id: TASK-040
 type: Task
 title: "Tool Discovery (3/3): Security/Adversarial Tests, MCP & Embedded E2E (tests/e2e/discovery_test.go), Config & Docs"
-status: todo
+status: done
 priority: P1
 parent_id: REQ-012
 author: ivk

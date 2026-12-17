@@ -1,7 +1,7 @@
 ---
 type: ADR
 title: "ADR-011: Отложенный каталог инструментов и лексический поиск (search_tools + call_tool, Zero-Embedding BM25, Keywords и Prompt-Cache Stability)"
-status: proposed
+status: accepted
 created_at: 2026-12-17
 updated_at: 2026-12-17
 tags: [adr, discovery, search-tools, proxy, bm25, keywords, prompt-cache, security, engine]

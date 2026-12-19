@@ -9,6 +9,13 @@ tags: [changelog, decisions, history]
 
 # Changelog — `mcp-wasi`
 
+## 2026-12-17 (Доработка #17) — Спецификация скрытия тулов в Discovery и гарантий исключения `tools.denied_tools` (`ADR-011`, `REQ-014`: `TASK-045`..`TASK-046`)
+
+- По результатам дизайн-интервью (`/grill-me`) подготовлены дополнение к [ADR-011](./_topics/adr-011-tool-discovery-and-search.md), спецификация [REQ-014](./_requirements/docs/REQ-014.md) и декомпозиция `TASK-045`..`TASK-046`:
+  - **Мягкое скрытие `discovery.hidden_tools`:** глобальный список glob-паттернов по exposed-именам (валидируется `ValidateToolPattern`), скрывающий реальные инструменты из `ListTools` / MCP `tools/list`, `Engine.SearchTools`, `search_tools` (`Matches`, `Total*`) и сводки `formatDeferredSummary` **всегда** — даже при `discovery.enabled: false`; перебивает `pinned_tools`, не скрывает системные мета-тулы (`search_tools`/`call_tool`, которые остаются в `ListTools` даже при `len(deferred) == 0`), не снимает коллизии имён и оставляет скрытые тулы вызываемыми по точному имени через `call_tool` и прямой `CallTool` / MCP `tools/call`.
+  - **Граница с жёстким запретом `REQ-006` (`tools.denied_tools`):** сохранена raw-name семантика `defaults.tools.denied_tools` / `modules.<id>.tools.denied_tools` без отдельного `discovery.denied_tools`, `modules.<id>.hidden_tools`, `builtin: deny_tool` или динамического runtime API; зафиксированы и покрыты матрицей тестов гарантии полного исключения `tools.denied_tools` (для `.mcpw` и `HostModule`, при холодном старте, `RegisterModule` и `HotSwapModuleBytes`) со всех поверхностей Discovery.
+  - **Safety Clamping `call_tool.Annotations.ReadOnlyHint`:** расчёт `areCatalogToolsReadOnly` исправлен на проверку всех вызываемых реальных инструментов сессии (`filteredReal`), включая `hidden_tools` и `pinned_tools`, чтобы `call_tool` никогда не получал ложный `ReadOnlyHint: true` при наличии скрытого write-тула.
+
 ## 2026-12-17 (Доработка #16) — Спецификация сохранения результатов MCP-тулов в файлы и артефакты (`ADR-012`, `REQ-013`: `TASK-041`..`TASK-044`)
 
 - По результатам дизайн-интервью (`/grill-me`) подготовлены [ADR-012](./_topics/adr-012-artifact-spill-and-file-offload.md), спецификация [REQ-013](./_requirements/docs/REQ-013.md) и декомпозиция `TASK-041`..`TASK-044` для сохранения результатов MCP-тулов в файлы при 100% совместимости тех же `.mcpw` со стандартом MCP (`stdio` и `Streamable HTTP`):

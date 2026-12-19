@@ -18,7 +18,7 @@ tags: [adr, discovery, search-tools, proxy, bm25, keywords, prompt-cache, securi
 
 При этом векторные эмбеддинги для каталога из десятков/сотен инструментов избыточны: они тянут внешние API-вызовы или локальные модели, ломают оффлайн/Zero-Deps инварианты и хуже справляются с точными именами (`gitlab_get_merge_request`), префиксами модулей и доменными ключевыми словами.
 
-Связано с [ADR-006](./adr-006-tool-scopes-and-access-control.md), [ADR-007](./adr-007-middleware-subsystem.md), [ADR-010](./adr-010-embeddable-runtime-sdk.md) и спецификацией [REQ-012](../_requirements/docs/REQ-012.md).
+Связано с [ADR-006](./adr-006-tool-scopes-and-access-control.md), [ADR-007](./adr-007-middleware-subsystem.md), [ADR-010](./adr-010-embeddable-runtime-sdk.md), [REQ-012](../_requirements/docs/REQ-012.md) и [REQ-014](../_requirements/docs/REQ-014.md).
 
 ---
 
@@ -101,3 +101,34 @@ tags: [adr, discovery, search-tools, proxy, bm25, keywords, prompt-cache, securi
 ### Компромиссы
 - Для `deferred`-тулов вызов идёт через `call_tool({ name, arguments })`, где `arguments` — произвольный JSON-объект (нативная валидация аргументов на уровне LLM API применяется только к `pinned_tools`, а для `deferred` модель опирается на точную `input_schema`, возвращённую из `search_tools`, плюс валидацию на стороне хоста/модуля).
 - Добавление опционального `Keywords []string` в `pkg/abi.ToolSpec` обратно совместимо (старые `.mcpw` продолжают работать без пересборки).
+
+---
+
+## 4. Дополнение (`REQ-014`): Скрытие инструментов (`discovery.hidden_tools`) и граница с `REQ-006` `tools.denied_tools`
+
+При практической эксплуатации `Discovery` выявлена потребность мягко убирать часть инструментов из каталога и поисковой выдачи (оставляя их вызываемыми по точному имени), а также явно зафиксировать границу с жёстким запретом из [ADR-006](./adr-006-tool-scopes-and-access-control.md) / [REQ-006](../_requirements/docs/REQ-006.md) и исправить safety clamping мета-тула `call_tool`.
+
+### 4.1. Разделение ролей: `REQ-006 tools.denied_tools` vs `discovery.hidden_tools`
+
+1. **Жёсткий запрет (`REQ-006` `defaults.tools.denied_tools` / `modules.<id>.tools.denied_tools`):**
+   - Сохраняет исходную raw-name семантику [REQ-006](../_requirements/docs/REQ-006.md): сопоставляет raw-имя инструмента внутри модуля (до `tool_prefix`) и вырезает запрещённые инструменты ещё при построении `EffectiveDescribe` (`.mcpw`) и `managedHostModule` (`HostModule`), до `validateNoCollisions` и `BaseTools()`.
+   - Гарантируется (и покрывается сквозными/security тестами в [REQ-014](../_requirements/docs/REQ-014.md)), что отклонённые `tools.denied_tools` инструменты никогда не попадают в `ListTools`, `SearchTools`, `search_tools`, `formatDeferredSummary`, расчёт `call_tool.ReadOnlyHint` и не могут быть вызваны ни через `call_tool`, ни напрямую.
+2. **Мягкое скрытие (`discovery.hidden_tools`):**
+   - Глобальный список glob-паттернов по **exposed-именам** (на одном уровне с `discovery.pinned_tools`), валидируемый через `ValidateToolPattern`.
+   - Исключает совпавшие реальные инструменты из `ListTools` / MCP `tools/list`, `Engine.SearchTools`, `search_tools` (`Matches`, `TotalMatched`, `TotalCatalog`) и однострочной сводки `formatDeferredSummary`, **независимо от значения `discovery.enabled`** (`true` или `false`).
+   - Цепочка приоритетов: `REQ-006 (tools.denied_tools / scopes)` > `REQ-007 (filter_tools)` > `discovery.hidden_tools` > `discovery.pinned_tools` > `deferred`.
+   - Скрытые через `discovery.hidden_tools` инструменты **остаются вызываемыми** по точному exposed-имени (через `call_tool` и прямой `Engine.CallTool` / MCP `tools/call`) с прохождением полного пайплайна безопасности (`REQ-006`, `REQ-007`, Onion Pipeline, Async HITL, Spill, `AuditSink`). Поскольку они остаются в `BaseTools()`, `hidden_tools` не снимает коллизии имён и не обходит `validateNoCollisions`.
+   - Паттерны `discovery.hidden_tools` применяются только к реальным инструментам (даже `"*"` не скрывает `search_tools` и `call_tool`); при `len(deferred) == 0` оба мета-тула сохраняются в каталоге ради стабильности Prompt Cache и возможности вызова скрытых тулов через `call_tool`.
+
+### 4.2. Исправление safety clamping `call_tool.Annotations.ReadOnlyHint`
+
+В исходной реализации `REQ-012` функция `areCatalogToolsReadOnly` проверяла только видимые `deferred`-инструменты (когда `len(deferred) > 0`). Поскольку `call_tool` проксирует вызов к **любому** разрешённому реальному инструменту сессии (включая `hidden_tools` и `pinned_tools`), по [REQ-014](../_requirements/docs/REQ-014.md) `call_tool.Annotations.ReadOnlyHint` рассчитывается строго по всему множеству вызываемых реальных инструментов `filteredReal`. Если среди `hidden_tools` или `pinned_tools` есть хотя бы один write/delete инструмент, `call_tool` обязан иметь `ReadOnlyHint: false`.
+
+### 4.3. Отклонённые альтернативы для `REQ-014`
+
+1. **Отдельное поле `discovery.denied_tools` или смена `tools.denied_tools` на exposed-имена:**
+   - *Отклонено:* дублирует или ломает уже существующий и документированный контракт `REQ-006` `tools.denied_tools`.
+2. **Per-module `modules.<id>.hidden_tools`:**
+   - *Отклонено:* глобального списка `discovery.hidden_tools` по exposed-именам достаточно и он симметричен `discovery.pinned_tools`.
+3. **Новая мидлварь `builtin: deny_tool` или динамический runtime Go API на `Engine`:**
+   - *Отклонено:* на данном этапе достаточно декларативной конфигурации в `policy.yaml`; контекстная фильтрация по ролям/тегам уже решается через `filter_tools` мидлвари (`REQ-007`).

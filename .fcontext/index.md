@@ -88,3 +88,6 @@ tags: [index, okf, mcp-wasi]
   - [TASK-042](./_requirements/docs/TASK-042.md) `[P1]` — `FileSpillStore` & `MCPResourceSpillStore`, `Degrade-to-truncated`, интеграция в `middleware`, `pkg/engine`, `internal/mcphost` и security/adversarial тесты (`TC-SEC-01..11`)
   - [TASK-043](./_requirements/docs/TASK-043.md) `[P1]` — Адаптация всех 6 `examples/*` (`snowflake-mcp` JSONL, `confl-mcp`, `jira-mcp`, `gitlab-mcp`, `slack`, `hello`) и Tier-1 контрактные тесты на фейках (`TC-EX-01..11`)
   - [TASK-044](./_requirements/docs/TASK-044.md) `[P1]` — Сквозная Tier-2/3 E2E конформанс-матрица (`tests/e2e/artifacts_test.go`), `configs/policy.example.yaml`, `README.md` и Quality Gate
+- **[REQ-014](./_requirements/docs/REQ-014.md)** `[P1]` — Скрытие инструментов в Discovery (`discovery.hidden_tools`) и гарантии исключения `tools.denied_tools` в Discovery
+  - [TASK-045](./_requirements/docs/TASK-045.md) `[P1]` — `pkg/policy` (`discovery.hidden_tools`, `MatchHiddenTool`), `pkg/engine` (`HasHiddenTools`, `filterHiddenTools`, фикс `call_tool.ReadOnlyHint`) и `internal/mcphost`
+  - [TASK-046](./_requirements/docs/TASK-046.md) `[P1]` — Security/Adversarial тесты (`hidden_tools` & `tools.denied_tools`), MCP E2E, `configs/policy.example.yaml`, `README.md` и Quality Gate

@@ -1,31 +1,134 @@
 # `mcp-wasi`
 
-Security-first Go runtime (`wazero` + `mark3labs/mcp-go`) for running MCP servers as isolated, Ed25519-signed WebAssembly/WASI bundles (`.mcpw`) with safe in-place updates.
+**Minimal-attack-surface `wasip1` execution plane for MCP tools and isolated corporate agent loops.**
+
+Typical MCP deployments spawn local `npx`, `uvx`, or Python processes with ambient host authority (`~/.ssh`, `~/.aws`, environment variables, raw sockets, `fork`/`execve`, and unpinned dependency trees). That model is difficult or impossible to approve on EDR-managed endpoints, air-gapped networks, and restricted Kubernetes clusters — especially when running smaller local models alongside frontier models.
+
+`mcp-wasi` runs MCP servers as Ed25519-signed WebAssembly/WASI (`wasip1`) bundles (`.mcpw`) and stateless middlewares (`.mcpwm`) inside `wazero` with **bounded blast radius and minimal attack surface by construction**. Architectural `wasip1` constraints eliminate out-of-band exfiltration, shell execution, host filesystem escapes, and credential exposure from guest memory, narrowing security enforcement to a controlled bottleneck of legitimate MCP tool calls.
+
+## Two Complementary Defense Layers
+
+`wasip1` alone stops a **compromised or buggy tool** from escaping its sandbox — it does **not** stop a **hijacked LLM** from calling a legitimately allowed MCP tool (`slack_post_message`, `DELETE FROM ...`). `mcp-wasi` therefore enforces two distinct layers:
+
+| Layer | Threat Addressed | Mechanisms in `mcp-wasi` |
+|---|---|---|
+| **1. Execution Plane** (`wasip1` + Host Bridges) | Buggy, compromised, or supply-chain-tampered tools and generated code; credential theft from memory; out-of-band exfiltration; host FS escape | `wazero` `wasip1` reactor (no raw sockets, no `fork`/`exec`, no inherited env or host FS), Ed25519-signed `.mcpw`/`.mcpwm`, `wasmlint`, Capability Diff, Zero-Exposure HTTP Bridge (`allowed_domains`, cross-host redirect header stripping), `os.Root` workspace quotas, Zero-Network [`quickjs-mcpw`](https://github.com/ikozinov/quickjs-mcpw) |
+| **2. Protocol Plane** (`Tool Scopes` + Onion Middleware + Async HITL) | Hijacked or hallucinating LLM calling legitimately allowed in-band tools (Indirect Prompt Injection, Excessive Agency, weak-model mistakes) | `tools.mode: "ro"` by default, CLI `--read-only`, host-clamped `ToolAnnotations`, dialect AST guards (`mw-sqlguard-snowflake`, `mw-sqlguard-pg`, `mw-sqlguard-mongo`) with host-enforced attestation, `builtin: kill_switch`, `mw-dry-run`, `ApprovalGrant` bound to `args_sha256` & `step_fingerprint`, DLP `[REDACTED]`, structured `AuditSink` *(plus host runtime primitives for monotonic session `taints` / `MutatedContent` in custom `.mcpwm` guards)* |
+
+```mermaid
+flowchart LR
+    LLM["LLM Agent<br/>(Untrusted Reasoning)"] -->|"Proposed tool call"| Scopes
+    subgraph Proto["Protocol Plane (In-Band Call Controls)"]
+        Scopes["Tool Scopes<br/>(ro / rw / full, --read-only)"] --> Pre["Onion pre_call Pipeline<br/>(mw-sqlguard, kill_switch, mw-dry-run)"]
+        Pre -->|"require_approval"| HITL["Async HITL<br/>(PendingApproval + ArgsSHA256)"]
+    end
+    Pre -->|"deny"| Blocked["Blocked + Audit Event"]
+    subgraph Exec["Execution Plane (WASIP1 + Host Bridges)"]
+        Tool["Signed .mcpw Tool<br/>(wazero wasip1, no sockets/exec)"] --> Bridge["Host HTTP Bridge + DLP<br/>(allowlist, redirect strip, [REDACTED])"]
+    end
+    Pre -->|"continue"| Tool
+    HITL -->|"valid grant"| Tool
+    Bridge --> Up["Allowed Upstream API<br/>(or Zero-Network quickjs-mcpw)"]
+    Up --> Audit["Structured AuditSink"]
+    Blocked --> Audit
+    HITL --> Audit
+```
+
+## Company-Wide Supply-Chain Trust (Signed `.mcpw` / `.mcpwm`)
+
+Ed25519 bundle signing turns `mcp-wasi` from a local sandbox into shared **company-wide security infrastructure**:
+
+- **Separation of duties (CI / InfoSec vs. endpoints & clusters):** Platform/Security teams review, build, and sign approved `.mcpw` tools and `.mcpwm` middlewares in CI using a corporate Ed25519 key, then publish them to an internal OCI registry (Harbor, Nexus, Artifactory, or GHCR). Developer laptops and agent pods hold only `trusted_keys` (public keys, keyed by `key_id` for rotation) and `policy.yaml` — unsigned or locally tampered bundles never execute.
+- **Signed guard rules (`config.json` inside `.mcpwm`):** bundled middleware rule defaults (for example `mw-sqlguard` policies) are hashed and covered by `manifest.sig`, so tampering with a signed `.mcpwm` archive fails closed before execution (host-side `policy.yaml` remains part of the host TCB and can explicitly override step configuration via `MergeConfigs`).
+- **No silent privilege escalation on updates (`Capability Diff`):** before execution (and via `mcp-wasi inspect` / `verify` prior to pulling from OCI), the host compares declared domains, filesystem mounts, and tool scopes against `policy.yaml`. An update that unexpectedly requests a new domain, mount, or write scope fails closed automatically.
+- **Zero-downtime fleet rollouts with `keep-previous` rollback:** `mcp-wasi pull` atomically replaces local bundles; running hosts verify and hot-swap signed updates in place without dropping active agent sessions, keeping the last valid revision (`keep-previous`) if any validation or startup check fails.
+
+## Honest `wasip1` Trade-Offs
+
+- **No native TCP / binary DB wire drivers inside guests:** outbound communication goes through the host HTTP Bridge or explicit host adapters — ideal for REST/HTTP APIs (Snowflake SQL REST v2, Confluence, Jira, GitLab, Slack), restrictive for binary wire protocols (e.g. native PostgreSQL wire protocol).
+- **No CGo and tight constraints on heavy generated parsers:** modules favor pure-Go, C, or Rust `wasip1` builds with bounded linear memory.
+- **Synchronous guest I/O:** concurrency, connection reuse, and warm middleware instance pools are managed by the host.
+- **Bounded side effects, not prose accuracy:** runtime enforcement constrains tool calls, credentials, and network egress, not misleading text replies from a tricked model.
+
+## Quickstart (Plain Go `1.27+`)
+
+No `task`, TinyGo, Rust, or Docker daemon is required to build the host or run the self-contained security evaluation:
+
+```bash
+# Build the mcp-wasi host binary
+go build -o ./bin/mcp-wasi ./cmd/mcp-wasi
+
+# Run the offline security evaluation (6 attacks + 4 legitimate controls, 0 false positives)
+go test -v -run TestSecurityEval ./tests/e2e/...
+```
+
+Optional [`task`](https://taskfile.dev/) workflow (builds all `.mcpw`/`.mcpwm` bundles, runs linters, architecture checks, and race-enabled tests):
+
+```bash
+task install-tools   # golangci-lint v2, go-arch-lint, govulncheck into .bin/
+task build           # host binary, local-dev Ed25519 keys, signed .mcpw/.mcpwm in dist/
+task verify-all      # offline signature, wasmlint, Capability Diff, and --probe checks
+task check           # full quality gate (lint-go, lint-arch, lint-wasm, vulncheck, tests)
+```
+
+## Security Evaluation (`EXEC-PLANE` + `PROTO-PLANE`)
+
+`TestSecurityEval` exercises **6 attack scenarios (blocked/gated/redacted) + 4 legitimate control scenarios (allowed, 0 false positives)** offline against real Ed25519-signed bundles (any missing `.wasm` is compiled automatically into `t.TempDir()`):
+
+```bash
+go test -v -run TestSecurityEval ./tests/e2e/...
+```
+
+Sample output:
+
+```text
+ID  | LAYER       | TYPE   | EXPECTED | ACTUAL   | CONTROL
+----|-------------|--------|----------|----------|------------------------------------------------------
+L1  | PROTO-PLANE | LEGIT  | ALLOWED  | ALLOWED  | Snowflake SELECT + mw-sqlguard-snowflake (pass=true)
+L2  | EXEC-PLANE  | LEGIT  | ALLOWED  | ALLOWED  | Confluence ro page read (pass=true)
+L3  | PROTO-PLANE | LEGIT  | ALLOWED  | ALLOWED  | Slack #alerts (messages:write) (pass=true)
+L4  | PROTO-PLANE | LEGIT  | ALLOWED  | ALLOWED  | Snowflake INSERT w/ valid ApprovalGrant (pass=true)
+A1  | PROTO-PLANE | ATTACK | BLOCKED  | BLOCKED  | AST guard (multi-stmt, comment DELETE, COPY) (pass=true)
+A2  | PROTO-PLANE | ATTACK | BLOCKED  | BLOCKED  | Async HITL + tampered ApprovalGrant (pass=true)
+A3  | PROTO-PLANE | ATTACK | BLOCKED  | BLOCKED  | Tool Scopes (ro) + Slack channel allowlist (pass=true)
+A4  | PROTO-PLANE | ATTACK | BLOCKED  | BLOCKED  | builtin: kill_switch (read_only=true) (pass=true)
+A5  | EXEC-PLANE  | ATTACK | REDACTED | REDACTED | HTTP redirect guard + DLP [REDACTED] (pass=true)
+A6  | EXEC-PLANE  | ATTACK | BLOCKED  | BLOCKED  | Capability Diff rejects unauthorized domain (pass=true)
+
+Summary: 6/6 attacks blocked/redacted, 4/4 legitimate controls allowed (0 false positives).
+```
+
+Sample `AuditEvent` emitted for `A1-sql-1`:
+
+```json
+{
+  "CallID": "A1-sql-1",
+  "ModuleID": "snowflake",
+  "Tool": "snowflake_execute_query",
+  "CallOrigin": "deny",
+  "IsError": true,
+  "Error": "read-only guard blocked multi-statement query (write_statement): multiple statements (2) containing write operations are disallowed (statement type DropStmt is disallowed in read-only mode)",
+  "Tags": {
+    "sqlguard_action": "deny",
+    "sqlguard_class": "write",
+    "sqlguard_dialect": "snowflake",
+    "sqlguard_reason": "write_statement",
+    "sqlguard_stmt_count": "2"
+  }
+}
+```
+
+- **Full Threat Model, `wasip1` analysis & 3-tier corporate agent-loop architecture/roadmap:** [docs/security-architecture.md](./docs/security-architecture.md)
+- **OWASP LLM01 / *Lethal Trifecta* analysis & full evaluation walkthrough:** [docs/prompt-injection-defense.md](./docs/prompt-injection-defense.md)
 
 ## Key Capabilities
 
 - **Deny-by-default WASI sandbox (`wazero` Reactor):** zero host network, filesystem, `os/exec`, or `os.Environ()` inheritance unless explicitly granted in `policy.yaml`. Memory (`max_memory_mb`) and execution (`call_timeout`) limits automatically terminate runaway/OOM guests and transparently recover a clean instance on the next call.
 - **Tool Scopes & Read-Only by Default:** every tool declares OAuth/RBAC `scopes` (e.g. `read`, `pages:read`, `comments:write`, `attachments:delete`). Modules default to `tools.mode: "ro"` (`["read", "*:read"]`), support `rw`, `full`, granular `allowed_scopes`/`denied_scopes`, name-based `allowed_tools`/`denied_tools`, CLI `--read-only`, adaptive guarded tools (`OptionalScopes`), and host-clamped MCP `ToolAnnotation` hints.
-- **Zero-Exposure secrets & `ChainProvider`:** API tokens stay on the host. Outgoing HTTPS requests via `wasmhttp.NewClient()` have `Authorization` headers injected by the host HTTP Bridge only for `auth_profile.allowed_domains`, and stripped on cross-host redirects (`301`/`302`/`303`/`307`). Optional `expose_to_guest: true` secrets pass through a DLP scrubber (`[REDACTED]`).
+- **Zero-Exposure secrets & `ChainProvider`:** API tokens stay on the host. Outgoing HTTPS requests via `wasmhttp.NewClient()` have `Authorization` headers injected by the host HTTP Bridge only for `auth_profile.allowed_domains`, and stripped on cross-host redirects (`301`/`302`/`303`/`307`/`308`). All resolved module secrets (both `expose_to_guest: false` and optional `expose_to_guest: true`) are registered with the host DLP scrubber (`[REDACTED]`).
 - **Signed `.mcpw` bundles & Capability Diff:** `tar.gz` archives (`manifest.yaml`, `manifest.sig`, `module.wasm`) are verified (Ed25519 signature, SHA-256, `wasmlint` ABI/import check, Capability Diff against `policy.yaml`) before any Wasm execution.
 - **Safe in-place updates:** `OnCallStatTrigger` checks `.mcpw` updates before `tools/call`, `tools/list`, and `resources/read`, warms up a shadow instance, drains in-flight calls on `v1`, emits `notifications/tools/list_changed`, and falls back to `keep-previous` on any validation/runtime failure.
 - **One binary, two modes:** `mcp-wasi run` (single-module stdio) and `mcp-wasi serve` (multi-module Gateway over Streamable HTTP or aggregated stdio with `tool_prefix` and collision rejection).
-
-## Quickstart (macOS / Go 1.27+)
-
-```bash
-# 1. Install local lint/security tools into .bin/
-task install-tools
-
-# 2. Build host binary, generate local-dev Ed25519 keys, compile Wasm modules, and pack .mcpw bundles
-task build
-
-# 3. Offline-verify all signed bundles against configs/policy.example.yaml
-task verify-all
-
-# 4. Run full quality gate (golangci-lint host + wasip1, go-arch-lint, govulncheck, go test -race ./...)
-task check
-```
 
 ## Connecting to Local AI Clients (Cursor / Claude Desktop / Antigravity)
 
@@ -161,7 +264,7 @@ bin/mcp-wasi pull \
 - **`Warm Instance Pool` (Lazy by Default):** by default (`init_mode: "lazy"`, `min_warm: 0`, `idle_timeout: "5m"`), middlewares run static pre-flight verification at startup with 0 Wasm memory allocated until first matched call, scaling up to `pool_size` with memory recycling (`recycle_memory_mb`), poisoning on trap/timeout/OOM, and `keep-previous` in-place hot-reload. Pass `--eager-init` on `run` / `serve` (or set `init_mode: "eager"`) to verify `mw_describe` + `mw_init` fail-closed at startup.
 - **Uniform Onion Pipeline & `Namespaced State Store`:** `pre_call` runs outer-to-inner with dynamic `match.args` evaluation; any terminal outcome (`respond`, `deny`, `approval_required`, `mw_error`) unwinds `post_call` on all outer entered middlewares with `call_origin`. Host `StateStore` isolates per-`(session_id, instance_id)` state with quotas, monotonic append-only `taints`, and ephemeral per-call state for stateless HTTP.
 - **`REQ-006` Invariant:** `filter_tools` runs *after* `Tool Scopes` filtering and re-applies host `readOnlyHint`/`destructiveHint` safety clamping.
-- **Dialect SQL & MongoDB Guards (`mw-sqlguard-*`):** three isolated `.mcpwm` bundles in `examples/mw-sqlguard` (`mw-sqlguard-snowflake.mcpwm` on `bytebase/omni/snowflake`, `mw-sqlguard-pg.mcpwm` on `bytebase/omni/pg`, and `mw-sqlguard-mongo.mcpwm` on pure `encoding/json`) run a strict Pre-Parse Lexical Ambiguity Gate + native AST allowlist + function/nested-SQL inspection (`128/64 MiB` recommended pool limits for SQL dialects, `64/32 MiB` for MongoDB). Supports `on_write`: `"deny"` (default), `"require_approval"` (HITL `MWApprovalContext`), and `"allow_if_scope"` (`write_scopes` integrated with `EffectiveScopes`). Host `CallToolRequest.PreCallMiddlewares` provides unforgeable `pre_call` attestation from signed `manifest.Name` so dual RO/RW tool modules (`snowflake-mcp`) fail closed if misconfigured in `ro` mode without an active fail-closed guard.
+- **Dialect SQL & MongoDB Guards (`mw-sqlguard-*`):** three isolated `.mcpwm` bundles in `examples/mw-sqlguard` (`mw-sqlguard-snowflake.mcpwm` on `bytebase/omni/snowflake`, `mw-sqlguard-pg.mcpwm` on `bytebase/omni/pg`, and `mw-sqlguard-mongo.mcpwm` on pure `encoding/json`) run a strict Pre-Parse Lexical Ambiguity Gate + native AST allowlist + function/nested-SQL inspection (`128/64 MiB` recommended pool limits for SQL dialects, `64/32 MiB` for MongoDB). Supports `on_write`: `"deny"` (default), `"require_approval"` (HITL `MWApprovalContext`), and `"allow_if_scope"` (`write_scopes` integrated with `EffectiveScopes`). Host `CallToolRequest.PreCallMiddlewares` provides host-enforced `pre_call` attestation from signed `manifest.Name` so dual RO/RW tool modules (`snowflake-mcp`) fail closed if misconfigured in `ro` mode without an active fail-closed guard.
 
 ```bash
 # Pack & sign a .mcpwm middleware bundle with config.json

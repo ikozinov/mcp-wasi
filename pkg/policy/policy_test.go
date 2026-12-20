@@ -1345,3 +1345,218 @@ modules:
 		}
 	})
 }
+
+func TestApprovalPolicyValidationInheritanceCloneAndRequiresApproval(t *testing.T) {
+	t.Parallel()
+	dir := t.TempDir()
+	_, pubPath, err := bundle.GenerateKeyPair(dir, "k1")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	t.Run("TC-HITL-POL-01 validates approval_scopes and approval_tools patterns", func(t *testing.T) {
+		validYAML := fmt.Sprintf(`version: "1"
+trusted_keys:
+  k1:
+    algorithm: ed25519
+    public_key_file: %q
+defaults:
+  tools:
+    mode: "rw"
+    approval_scopes: ["*:write", "write", "*:delete", "delete"]
+    approval_tools: ["edit_note", "drop_*"]
+modules:
+  app:
+    bundle: "app.mcpw"
+    tools:
+      approval_scopes: ["notes:write"]
+      approval_tools: ["delete_*"]
+`, pubPath)
+		if _, pErr := policy.ParseBytes([]byte(validYAML), dir, policy.LoadOptions{}); pErr != nil {
+			t.Fatalf("expected valid approval policy, got: %v", pErr)
+		}
+
+		badCases := []struct {
+			name  string
+			tools string
+		}{
+			{"defaults bad approval_scopes uppercase", "defaults:\n  tools:\n    approval_scopes: [\"Notes:Write\"]\n"},
+			{"defaults empty approval_scopes pattern", "defaults:\n  tools:\n    approval_scopes: [\"\"]\n"},
+			{"defaults invalid glob approval_scopes", "defaults:\n  tools:\n    approval_scopes: [\"[bad\"]\n"},
+			{"defaults approval_tools slash", "defaults:\n  tools:\n    approval_tools: [\"a/b\"]\n"},
+			{"defaults approval_tools whitespace", "defaults:\n  tools:\n    approval_tools: [\"edit note\"]\n"},
+			{"defaults empty approval_tools pattern", "defaults:\n  tools:\n    approval_tools: [\"\"]\n"},
+			{"defaults invalid glob approval_tools", "defaults:\n  tools:\n    approval_tools: [\"[bad\"]\n"},
+			{"module bad approval_scopes", "modules:\n  app:\n    bundle: \"app.mcpw\"\n    tools:\n      approval_scopes: [\"BAD:SCOPE\"]\n"},
+			{"module bad approval_tools", "modules:\n  app:\n    bundle: \"app.mcpw\"\n    tools:\n      approval_tools: [\"bad/tool\"]\n"},
+		}
+		for _, tc := range badCases {
+			t.Run(tc.name, func(t *testing.T) {
+				raw := fmt.Sprintf("version: \"1\"\ntrusted_keys:\n  k1:\n    algorithm: ed25519\n    public_key_file: %q\n%s", pubPath, tc.tools)
+				if _, pErr := policy.ParseBytes([]byte(raw), dir, policy.LoadOptions{}); pErr == nil {
+					t.Fatalf("expected validation error for %s", tc.name)
+				}
+			})
+		}
+	})
+
+	t.Run("TC-HITL-POL-02 inheritance, explicit empty reset, nil vs empty Clone preservation, backward compat", func(t *testing.T) {
+		raw := fmt.Sprintf(`version: "1"
+trusted_keys:
+  k1:
+    algorithm: ed25519
+    public_key_file: %q
+defaults:
+  tools:
+    mode: "rw"
+    approval_scopes: ["*:write", "write"]
+    approval_tools: ["edit_note"]
+modules:
+  inherit_mod:
+    bundle: "inherit.mcpw"
+  override_mod:
+    bundle: "override.mcpw"
+    tools:
+      approval_scopes: ["billing:write"]
+      approval_tools: ["charge_*"]
+  reset_mod:
+    bundle: "reset.mcpw"
+    tools:
+      approval_scopes: []
+      approval_tools: []
+`, pubPath)
+		pol, pErr := policy.ParseBytes([]byte(raw), dir, policy.LoadOptions{})
+		if pErr != nil {
+			t.Fatalf("ParseBytes: %v", pErr)
+		}
+
+		// Inheritance (nil -> inherits defaults).
+		inheritMod := pol.Modules["inherit_mod"]
+		if inheritMod.Tools.ApprovalScopes != nil || inheritMod.Tools.ApprovalTools != nil {
+			t.Fatalf("expected nil raw approval slices for inherit_mod, got %+v", inheritMod.Tools)
+		}
+		if !slices.Equal(inheritMod.EffectiveTools.ApprovalScopes, []string{"*:write", "write"}) {
+			t.Fatalf("inherit_mod EffectiveTools.ApprovalScopes = %v", inheritMod.EffectiveTools.ApprovalScopes)
+		}
+		if !slices.Equal(inheritMod.EffectiveTools.ApprovalTools, []string{"edit_note"}) {
+			t.Fatalf("inherit_mod EffectiveTools.ApprovalTools = %v", inheritMod.EffectiveTools.ApprovalTools)
+		}
+
+		// Explicit override.
+		overrideMod := pol.Modules["override_mod"]
+		if !slices.Equal(overrideMod.EffectiveTools.ApprovalScopes, []string{"billing:write"}) {
+			t.Fatalf("override_mod EffectiveTools.ApprovalScopes = %v", overrideMod.EffectiveTools.ApprovalScopes)
+		}
+		if !slices.Equal(overrideMod.EffectiveTools.ApprovalTools, []string{"charge_*"}) {
+			t.Fatalf("override_mod EffectiveTools.ApprovalTools = %v", overrideMod.EffectiveTools.ApprovalTools)
+		}
+
+		// Explicit reset ([] clears defaults).
+		resetMod := pol.Modules["reset_mod"]
+		if resetMod.Tools.ApprovalScopes == nil || len(resetMod.Tools.ApprovalScopes) != 0 {
+			t.Fatalf("expected non-nil empty raw ApprovalScopes for reset_mod, got %#v", resetMod.Tools.ApprovalScopes)
+		}
+		if resetMod.EffectiveTools.ApprovalScopes == nil || len(resetMod.EffectiveTools.ApprovalScopes) != 0 {
+			t.Fatalf("expected non-nil empty EffectiveTools.ApprovalScopes for reset_mod, got %#v", resetMod.EffectiveTools.ApprovalScopes)
+		}
+		if resetMod.EffectiveTools.ApprovalTools == nil || len(resetMod.EffectiveTools.ApprovalTools) != 0 {
+			t.Fatalf("expected non-nil empty EffectiveTools.ApprovalTools for reset_mod, got %#v", resetMod.EffectiveTools.ApprovalTools)
+		}
+		if req, rule := resetMod.EffectiveTools.RequiresApproval("edit_note", []string{"notes:write"}); req || rule != "" {
+			t.Fatalf("expected reset_mod RequiresApproval=false, got (%v, %q)", req, rule)
+		}
+
+		// Clone preserves nil vs non-nil empty AND isolates mutations.
+		cloned := pol.Clone()
+		if cloned.Modules["inherit_mod"].Tools.ApprovalScopes != nil {
+			t.Fatal("Clone turned nil ApprovalScopes into non-nil")
+		}
+		if cloned.Modules["reset_mod"].Tools.ApprovalScopes == nil || len(cloned.Modules["reset_mod"].Tools.ApprovalScopes) != 0 {
+			t.Fatal("Clone did not preserve non-nil empty ApprovalScopes")
+		}
+		if cloned.Modules["reset_mod"].EffectiveTools.ApprovalScopes == nil || len(cloned.Modules["reset_mod"].EffectiveTools.ApprovalScopes) != 0 {
+			t.Fatal("Clone did not preserve non-nil empty EffectiveTools.ApprovalScopes")
+		}
+		cloned.Defaults.Tools.ApprovalScopes[0] = "mutated"
+		cloned.Defaults.Tools.ApprovalTools[0] = "mutated"
+		cloned.Defaults.EffectiveTools.ApprovalScopes[0] = "mutated"
+		cloned.Defaults.EffectiveTools.ApprovalTools[0] = "mutated"
+		cloned.Modules["override_mod"].EffectiveTools.ApprovalScopes[0] = "mutated"
+		cloned.Modules["override_mod"].EffectiveTools.ApprovalTools[0] = "mutated"
+		if pol.Defaults.Tools.ApprovalScopes[0] != "*:write" || pol.Defaults.Tools.ApprovalTools[0] != "edit_note" {
+			t.Fatal("Clone did not isolate Defaults.Tools approval slices")
+		}
+		if pol.Defaults.EffectiveTools.ApprovalScopes[0] != "*:write" || pol.Defaults.EffectiveTools.ApprovalTools[0] != "edit_note" {
+			t.Fatal("Clone did not isolate Defaults.EffectiveTools approval slices")
+		}
+		if pol.Modules["override_mod"].EffectiveTools.ApprovalScopes[0] != "billing:write" || pol.Modules["override_mod"].EffectiveTools.ApprovalTools[0] != "charge_*" {
+			t.Fatal("Clone did not isolate module EffectiveTools approval slices")
+		}
+
+		// Backward compatibility when approval_* omitted.
+		plainYAML := fmt.Sprintf("version: \"1\"\ntrusted_keys:\n  k1:\n    algorithm: ed25519\n    public_key_file: %q\nmodules:\n  plain:\n    bundle: \"plain.mcpw\"\n", pubPath)
+		plainPol, plainErr := policy.ParseBytes([]byte(plainYAML), dir, policy.LoadOptions{})
+		if plainErr != nil {
+			t.Fatalf("ParseBytes plain: %v", plainErr)
+		}
+		if req, rule := plainPol.Modules["plain"].EffectiveTools.RequiresApproval("any_tool", []string{"notes:write"}); req || rule != "" {
+			t.Fatalf("expected plain policy RequiresApproval=(false,\"\"), got (%v, %q)", req, rule)
+		}
+	})
+
+	t.Run("TC-HITL-POL-03 RequiresApproval precedence, EvaluateTool deny priority, and ApplyReadOnlyOverride", func(t *testing.T) {
+		raw := fmt.Sprintf(`version: "1"
+trusted_keys:
+  k1:
+    algorithm: ed25519
+    public_key_file: %q
+defaults:
+  tools:
+    mode: "rw"
+    denied_tools: ["forbidden_write"]
+    denied_scopes: ["secrets:write"]
+    approval_scopes: ["*:write", "write"]
+    approval_tools: ["edit_note"]
+modules:
+  notes:
+    bundle: "notes.mcpw"
+`, pubPath)
+		pol, pErr := policy.ParseBytes([]byte(raw), dir, policy.LoadOptions{})
+		if pErr != nil {
+			t.Fatalf("ParseBytes: %v", pErr)
+		}
+		eff := pol.Modules["notes"].EffectiveTools
+
+		// Tool rule matches before scope rule.
+		if req, rule := eff.RequiresApproval("edit_note", []string{"notes:write"}); !req || rule != "tool:edit_note" {
+			t.Fatalf("expected (true, tool:edit_note), got (%v, %q)", req, rule)
+		}
+		if req, rule := eff.RequiresApproval("create_note", []string{"notes:write"}); !req || rule != "scope:*:write" {
+			t.Fatalf("expected (true, scope:*:write), got (%v, %q)", req, rule)
+		}
+		if req, rule := eff.RequiresApproval("read_note", []string{"notes:read"}); req || rule != "" {
+			t.Fatalf("expected (false, \"\"), got (%v, %q)", req, rule)
+		}
+
+		// Denied tools/scopes rejected by EvaluateTool regardless of approval_* rules.
+		if dec := policy.EvaluateTool(abi.ToolSpec{Name: "forbidden_write", Scopes: []string{"notes:write"}}, eff); dec.Allowed || dec.Reason != "denied_tools" {
+			t.Fatalf("expected denied_tools rejection, got %+v", dec)
+		}
+		if dec := policy.EvaluateTool(abi.ToolSpec{Name: "write_secret", Scopes: []string{"secrets:write"}}, eff); dec.Allowed || dec.Reason != "scope_denied" {
+			t.Fatalf("expected scope_denied rejection, got %+v", dec)
+		}
+
+		// ApplyReadOnlyOverride preserves ApprovalScopes and ApprovalTools.
+		pol.ApplyReadOnlyOverride()
+		roEff := pol.Modules["notes"].EffectiveTools
+		if !roEff.ReadOnlyOverride {
+			t.Fatal("expected ReadOnlyOverride=true")
+		}
+		if !slices.Equal(roEff.ApprovalScopes, []string{"*:write", "write"}) || !slices.Equal(roEff.ApprovalTools, []string{"edit_note"}) {
+			t.Fatalf("ApplyReadOnlyOverride dropped approval rules: %+v", roEff)
+		}
+		if req, rule := roEff.RequiresApproval("edit_note", []string{"notes:read"}); !req || rule != "tool:edit_note" {
+			t.Fatalf("expected tool approval rule preserved under ReadOnlyOverride, got (%v, %q)", req, rule)
+		}
+	})
+}

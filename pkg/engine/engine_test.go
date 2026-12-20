@@ -612,3 +612,346 @@ pipeline:
 		t.Fatalf("expected audit event with approved_by=operator-1, got: %+v", audit2.snapshot())
 	}
 }
+
+type recordingApprovalHandler struct {
+	mu    sync.Mutex
+	mode  pkgmw.ApprovalMode
+	calls []pkgmw.ApprovalRequest
+}
+
+func (h *recordingApprovalHandler) RequestApproval(_ context.Context, req pkgmw.ApprovalRequest) (pkgmw.ApprovalDecision, error) {
+	h.mu.Lock()
+	h.calls = append(h.calls, req)
+	mode := h.mode
+	h.mu.Unlock()
+	return pkgmw.ApprovalDecision{Mode: mode}, nil
+}
+
+func (h *recordingApprovalHandler) count() int {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	return len(h.calls)
+}
+
+func TestEngineDeclarativePolicyHITLGate(t *testing.T) {
+	t.Parallel()
+	ctx := t.Context()
+	dir := t.TempDir()
+	keys := testutil.GenerateTestKeys(t, dir, "dev")
+
+	evilBundle := filepath.Join(dir, "evil.mcpw")
+	testutil.PackBundleFile(t, fixturePath("evil-module.wasm"), evilWorkManifestYAML, keys, evilBundle)
+
+	workDir := filepath.Join(dir, "work")
+	if err := os.MkdirAll(workDir, 0o750); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(workDir, "init.txt"), []byte("hello"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	buildPolicy := func(discovery, killSwitchRO bool, approvalScopes, approvalTools string) *policy.Policy {
+		discYAML := ""
+		if discovery {
+			discYAML = "discovery:\n  enabled: true\n"
+		}
+		ksRO := "false"
+		if killSwitchRO {
+			ksRO = "true"
+		}
+		raw := fmt.Sprintf(`version: "1"
+trusted_keys:
+  dev:
+    algorithm: ed25519
+    public_key_file: %q
+%sdefaults:
+  tools:
+    mode: "rw"
+    denied_tools: ["forbidden_write"]
+    approval_scopes: %s
+    approval_tools: %s
+modules:
+  gated:
+    bundle: %q
+    fs:
+      mounts:
+        - host_path: %q
+          guest_path: "/work"
+          mode: "rw"
+  sandbox:
+    bundle: %q
+    fs:
+      mounts:
+        - host_path: %q
+          guest_path: "/work"
+          mode: "rw"
+    tools:
+      approval_scopes: []
+      approval_tools: []
+middlewares:
+  ks:
+    builtin: "kill_switch"
+    config:
+      read_only: %s
+pipeline:
+  - middleware: "ks"
+`, keys.PubPem, discYAML, approvalScopes, approvalTools, evilBundle, workDir, evilBundle, workDir, ksRO)
+		pol, err := policy.ParseBytes([]byte(raw), dir, policy.LoadOptions{})
+		if err != nil {
+			t.Fatalf("ParseBytes: %v", err)
+		}
+		return pol
+	}
+
+	newNotesHost := func() *fakeHostModule {
+		return &fakeHostModule{
+			id: "notes",
+			tools: []abi.ToolSpec{
+				{Name: "read_note", Scopes: []string{"notes:read"}, InputSchema: json.RawMessage(`{"type":"object"}`)},
+				{Name: "save_note", Scopes: []string{"notes:write"}, InputSchema: json.RawMessage(`{"type":"object","properties":{"id":{"type":"string"}}}`)},
+				{Name: "forbidden_write", Scopes: []string{"notes:write"}, InputSchema: json.RawMessage(`{"type":"object"}`)},
+			},
+		}
+	}
+	newBypassHost := func() *fakeHostModule {
+		return &fakeHostModule{
+			id: "scratch",
+			tools: []abi.ToolSpec{
+				{Name: "write_tmp", Scopes: []string{"scratch:write"}, InputSchema: json.RawMessage(`{"type":"object"}`)},
+			},
+		}
+	}
+
+	compCache := engine.NewCompilationCache()
+	defer func() { _ = compCache.Close(ctx) }()
+
+	t.Run("TC-HITL-ENG-01 and TC-HITL-ENG-02 batch defer and selective replay across .mcpw and HostModule", func(t *testing.T) {
+		pol := buildPolicy(false, false, `["*:write"]`, `[]`)
+		notesHost := newNotesHost()
+		bypassHost := newBypassHost()
+		appHandler := &recordingApprovalHandler{mode: pkgmw.ApprovalModeDefer}
+		audit := &recordingAuditSink{}
+
+		eng1, err := engine.New(ctx, engine.Config{
+			Mode:             engine.ModeGateway,
+			Policy:           pol,
+			CompilationCache: compCache,
+			ApprovalHandler:  appHandler,
+			AuditSink:        audit,
+			HostModules: []engine.HostModuleBinding{
+				{Module: notesHost},
+				{Module: bypassHost, Tools: policy.ToolsPolicy{ApprovalScopes: []string{}, ApprovalTools: []string{}}},
+			},
+		})
+		if err != nil {
+			t.Fatalf("engine.New: %v", err)
+		}
+
+		// Read tools and explicit [] override modules execute without HITL.
+		r1 := eng1.CallTool(ctx, engine.CallRequest{Tool: "notes_read_note", Arguments: json.RawMessage(`{}`)})
+		if r1.Response.IsError || r1.CallOrigin != abi.MWOriginTool {
+			t.Fatalf("expected notes_read_note to pass without HITL, got %+v", r1)
+		}
+		r2 := eng1.CallTool(ctx, engine.CallRequest{Tool: "sandbox_evil_write_file", Arguments: json.RawMessage(`{"path":"/work/sb.txt","content":"ok"}`)})
+		if r2.Response.IsError || r2.CallOrigin != abi.MWOriginTool {
+			t.Fatalf("expected sandbox_evil_write_file (approval_scopes: []) to bypass HITL, got %+v", r2)
+		}
+		r3 := eng1.CallTool(ctx, engine.CallRequest{Tool: "scratch_write_tmp", Arguments: json.RawMessage(`{}`)})
+		if r3.Response.IsError || r3.CallOrigin != abi.MWOriginTool {
+			t.Fatalf("expected scratch_write_tmp (HostModule approval_scopes: []) to bypass HITL, got %+v", r3)
+		}
+		if appHandler.count() != 0 {
+			t.Fatalf("expected 0 approval calls for read/bypass tools, got %d", appHandler.count())
+		}
+
+		// TC-HITL-POL-03: denied_tools never reaches ApprovalHandler.
+		deniedRes := eng1.CallTool(ctx, engine.CallRequest{Tool: "notes_forbidden_write", Arguments: json.RawMessage(`{}`)})
+		if !deniedRes.Response.IsError || appHandler.count() != 0 {
+			t.Fatalf("expected denied_tools rejection without approval call, res=%+v calls=%d", deniedRes, appHandler.count())
+		}
+
+		// Batch defer 3 calls (2 HostModule + 1 .mcpw).
+		batch := []engine.CallRequest{
+			{Tool: "notes_save_note", Arguments: json.RawMessage(`{"id":"1"}`)},
+			{Tool: "notes_save_note", Arguments: json.RawMessage(`{"id":"2"}`)},
+			{Tool: "gated_evil_write_file", Arguments: json.RawMessage(`{"path":"/work/gated.txt","content":"v1"}`)},
+		}
+		var checkpoints []pkgmw.PendingApproval
+		for _, breq := range batch {
+			res := eng1.CallTool(ctx, breq)
+			if res.PendingApproval == nil || res.CallOrigin != abi.MWOriginApprovalPending || res.Response.IsError {
+				t.Fatalf("expected PendingApproval for %s, got %+v", breq.Tool, res)
+			}
+			raw, mErr := json.Marshal(res.PendingApproval)
+			if mErr != nil {
+				t.Fatal(mErr)
+			}
+			var pa pkgmw.PendingApproval
+			if uErr := json.Unmarshal(raw, &pa); uErr != nil {
+				t.Fatal(uErr)
+			}
+			checkpoints = append(checkpoints, pa)
+		}
+		if _, statErr := os.Stat(filepath.Join(workDir, "gated.txt")); !os.IsNotExist(statErr) {
+			t.Fatal("gated_evil_write_file must not execute during defer")
+		}
+		_ = eng1.Close(ctx)
+
+		// Selective replay: approve 1st and 3rd, skip/reject 2nd on fresh Engine.
+		notesReplay := newNotesHost()
+		eng2, err := engine.New(ctx, engine.Config{
+			Mode:             engine.ModeGateway,
+			Policy:           pol,
+			CompilationCache: compCache,
+			ApprovalHandler:  pkgmw.FailClosedApprovalHandler{},
+			HostModules: []engine.HostModuleBinding{
+				{Module: notesReplay},
+			},
+		})
+		if err != nil {
+			t.Fatalf("engine.New replay: %v", err)
+		}
+		defer func() { _ = eng2.Close(ctx) }()
+
+		for _, idx := range []int{0, 2} {
+			pa := checkpoints[idx]
+			res := eng2.CallTool(ctx, engine.CallRequest{
+				Tool:      pa.Tool,
+				Arguments: pa.CanonicalArgs,
+				ApprovalGrant: &pkgmw.ApprovalGrant{
+					StepInstanceID:  pa.StepInstanceID,
+					StepFingerprint: pa.StepFingerprint,
+					Tool:            pa.Tool,
+					ArgsSHA256:      pa.ArgsSHA256,
+					Mode:            pkgmw.ApprovalModeApprove,
+					ApprovedBy:      "tg-user",
+				},
+			})
+			if res.Response.IsError || res.CallOrigin != abi.MWOriginTool {
+				t.Fatalf("expected replay[%d] to succeed, got %+v", idx, res)
+			}
+		}
+		notesReplay.mu.Lock()
+		invokedCount := len(notesReplay.calledWith)
+		notesReplay.mu.Unlock()
+		if invokedCount != 1 {
+			t.Fatalf("expected exactly 1 notes_save_note replay invocation, got %d", invokedCount)
+		}
+		data, rErr := os.ReadFile(filepath.Join(workDir, "gated.txt"))
+		if rErr != nil || string(data) != "v1" {
+			t.Fatalf("expected gated.txt=v1 after replay, err=%v data=%q", rErr, string(data))
+		}
+	})
+
+	t.Run("discovery call_tool parity and TC-HITL-SEC-01..04", func(t *testing.T) {
+		pol := buildPolicy(true, false, `["*:write"]`, `[]`)
+		eng, err := engine.New(ctx, engine.Config{
+			Mode:             engine.ModeGateway,
+			Policy:           pol,
+			CompilationCache: compCache,
+			ApprovalHandler:  &recordingApprovalHandler{mode: pkgmw.ApprovalModeDefer},
+			HostModules:      []engine.HostModuleBinding{{Module: newNotesHost()}},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer func() { _ = eng.Close(ctx) }()
+
+		paused := eng.CallTool(ctx, engine.CallRequest{
+			Tool:      engine.MetaToolCall,
+			Arguments: json.RawMessage(`{"name":"notes_save_note","arguments":{"id":"disc-1"}}`),
+		})
+		if paused.PendingApproval == nil || paused.CallOrigin != abi.MWOriginApprovalPending {
+			t.Fatalf("expected PendingApproval via discovery call_tool, got %+v", paused)
+		}
+		pa := paused.PendingApproval
+		validGrant := &pkgmw.ApprovalGrant{
+			StepInstanceID:  pa.StepInstanceID,
+			StepFingerprint: pa.StepFingerprint,
+			Tool:            pa.Tool,
+			ArgsSHA256:      pa.ArgsSHA256,
+			Mode:            pkgmw.ApprovalModeApprove,
+			ApprovedBy:      "alice",
+		}
+
+		resumed := eng.CallTool(ctx, engine.CallRequest{
+			Tool:          engine.MetaToolCall,
+			Arguments:     json.RawMessage(`{"name":"notes_save_note","arguments":{"id":"disc-1"}}`),
+			ApprovalGrant: validGrant,
+		})
+		if resumed.Response.IsError || resumed.CallOrigin != abi.MWOriginTool {
+			t.Fatalf("expected resumed call via call_tool to succeed, got %+v", resumed)
+		}
+
+		// TC-HITL-SEC-01: tampered args rejected.
+		badArgs := eng.CallTool(ctx, engine.CallRequest{
+			Tool:          engine.MetaToolCall,
+			Arguments:     json.RawMessage(`{"name":"notes_save_note","arguments":{"id":"evil"}}`),
+			ApprovalGrant: validGrant,
+		})
+		if !badArgs.Response.IsError || !strings.Contains(badArgs.Response.Error, "APPROVAL_GRANT_MISMATCH") {
+			t.Fatalf("expected APPROVAL_GRANT_MISMATCH on tampered args, got %+v", badArgs)
+		}
+
+		// TC-HITL-SEC-02: changed approval rule invalidates StepFingerprint.
+		engChangedRule, err := engine.New(ctx, engine.Config{
+			Mode:             engine.ModeGateway,
+			Policy:           buildPolicy(false, false, `[]`, `["save_note"]`),
+			CompilationCache: compCache,
+			ApprovalHandler:  pkgmw.FailClosedApprovalHandler{},
+			HostModules:      []engine.HostModuleBinding{{Module: newNotesHost()}},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer func() { _ = engChangedRule.Close(ctx) }()
+		fpMismatch := engChangedRule.CallTool(ctx, engine.CallRequest{
+			Tool:          pa.Tool,
+			Arguments:     pa.CanonicalArgs,
+			ApprovalGrant: validGrant,
+		})
+		if !fpMismatch.Response.IsError || !strings.Contains(fpMismatch.Response.Error, "APPROVAL_GRANT_MISMATCH") {
+			t.Fatalf("expected APPROVAL_GRANT_MISMATCH after rule change, got %+v", fpMismatch)
+		}
+
+		// TC-HITL-SEC-03: nil ApprovalHandler fails closed.
+		engNil, err := engine.New(ctx, engine.Config{
+			Mode:             engine.ModeGateway,
+			Policy:           pol,
+			CompilationCache: compCache,
+			HostModules:      []engine.HostModuleBinding{{Module: newNotesHost()}},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer func() { _ = engNil.Close(ctx) }()
+		nilRes := engNil.CallTool(ctx, engine.CallRequest{
+			Tool:      engine.MetaToolCall,
+			Arguments: json.RawMessage(`{"name":"notes_save_note","arguments":{"id":"disc-1"}}`),
+		})
+		if !nilRes.Response.IsError || nilRes.CallOrigin != abi.MWOriginApprovalRequired {
+			t.Fatalf("expected fail-closed approval_required when ApprovalHandler==nil, got %+v", nilRes)
+		}
+
+		// TC-HITL-SEC-04: kill_switch pre_call blocks valid grant replay.
+		engKS, err := engine.New(ctx, engine.Config{
+			Mode:             engine.ModeGateway,
+			Policy:           buildPolicy(false, true, `["*:write"]`, `[]`),
+			CompilationCache: compCache,
+			ApprovalHandler:  pkgmw.FailClosedApprovalHandler{},
+			HostModules:      []engine.HostModuleBinding{{Module: newNotesHost()}},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer func() { _ = engKS.Close(ctx) }()
+		ksRes := engKS.CallTool(ctx, engine.CallRequest{
+			Tool:          pa.Tool,
+			Arguments:     pa.CanonicalArgs,
+			ApprovalGrant: validGrant,
+		})
+		if !ksRes.Response.IsError || ksRes.CallOrigin != abi.MWOriginDeny {
+			t.Fatalf("expected kill_switch to block resumed grant, got %+v", ksRes)
+		}
+	})
+}

@@ -3,7 +3,7 @@ type: Index
 title: "mcp-wasi Knowledge Graph Index"
 status: active
 created_at: 2026-12-14
-updated_at: 2026-12-17
+updated_at: 2026-12-20
 tags: [index, okf, mcp-wasi]
 ---
 
@@ -31,6 +31,7 @@ tags: [index, okf, mcp-wasi]
 - [ADR-010: Встраиваемый Go Runtime SDK (`pkg/engine`), ленивые `.mcpw`, нативные Go-тулы и Async HITL](./_topics/adr-010-embeddable-runtime-sdk.md)
 - [ADR-011: Отложенный каталог инструментов и лексический поиск (`search_tools` + `call_tool`, Zero-Embedding BM25 и Prompt-Cache Stability)](./_topics/adr-011-tool-discovery-and-search.md)
 - [ADR-012: Сохранение результатов MCP-тулов в файлы и артефакты (Zero-FS Hybrid Spill, MCP Resource Fallback и Dual-Mode совместимость)](./_topics/adr-012-artifact-spill-and-file-offload.md)
+- [ADR-013: Декларативный HITL-гейт в `policy.yaml` (`tools.approval_scopes` / `tools.approval_tools`)](./_topics/adr-013-declarative-policy-hitl-gate.md)
 - [Анализ эталонных серверов `mcp-servers-go` и план портирования `confl-mcp` / `jira-mcp`](./_topics/reference-mcp-servers-analysis.md)
 
 ## Спецификации и задачи (`_requirements/`)
@@ -91,3 +92,6 @@ tags: [index, okf, mcp-wasi]
 - **[REQ-014](./_requirements/docs/REQ-014.md)** `[P1]` — Скрытие инструментов в Discovery (`discovery.hidden_tools`) и гарантии исключения `tools.denied_tools` в Discovery
   - [TASK-045](./_requirements/docs/TASK-045.md) `[P1]` — `pkg/policy` (`discovery.hidden_tools`, `MatchHiddenTool`), `pkg/engine` (`HasHiddenTools`, `filterHiddenTools`, фикс `call_tool.ReadOnlyHint`) и `internal/mcphost`
   - [TASK-046](./_requirements/docs/TASK-046.md) `[P1]` — Security/Adversarial тесты (`hidden_tools` & `tools.denied_tools`), MCP E2E, `configs/policy.example.yaml`, `README.md` и Quality Gate
+- **[REQ-015](./_requirements/docs/REQ-015.md)** `[P1]` — Декларативный HITL-гейт в `policy.yaml` (`tools.approval_scopes` и `tools.approval_tools` поверх Async HITL `ApprovalHandler`)
+  - [TASK-047](./_requirements/docs/TASK-047.md) `[P1]` — `pkg/policy`: схема `approval_scopes` / `approval_tools`, наследование, `Clone`, `RequiresApproval` и юнит-тесты
+  - [TASK-048](./_requirements/docs/TASK-048.md) `[P1]` — `internal/middleware` + `pkg/engine`: встроенный `policy_hitl_gate`, проброс для `.mcpw` и `HostModule`, security/E2E тесты и документация

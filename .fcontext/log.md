@@ -3,11 +3,17 @@ type: Log
 title: "mcp-wasi Architecture & Specification Changelog"
 status: active
 created_at: 2026-12-14
-updated_at: 2026-12-17
+updated_at: 2026-12-20
 tags: [changelog, decisions, history]
 ---
 
 # Changelog — `mcp-wasi`
+
+## 2026-12-20 (Доработка #18) — Спецификация декларативного HITL-гейта в `policy.yaml` (`ADR-013`, `REQ-015`: `TASK-047`..`TASK-048`)
+
+- По результатам дизайн-интервью (`/grill-me`) под интеграцию выборочных HITL-планов в `myassistant` (Telegram Interactive Widgets) подготовлены [ADR-013](./_topics/adr-013-declarative-policy-hitl-gate.md), спецификация [REQ-015](./_requirements/docs/REQ-015.md) и декомпозиция `TASK-047`..`TASK-048`:
+  - **Декларативные поля в `pkg/policy`:** добавлены `tools.approval_scopes` и `tools.approval_tools` (валидация через `ValidateScopePattern` / `ValidateToolPattern`, наследование `defaults.tools` → `modules.<id>.tools` с явным сбросом через `[]`, сохранение в `Policy.Clone()` и `ApplyReadOnlyOverride`, метод `EffectiveToolsPolicy.RequiresApproval`).
+  - **Встроенный `policy_hitl_gate` в `internal/middleware` + `pkg/engine`:** исполняется строго после пользовательских `pre_call` мидлварей и до `invoker` единообразно для `.mcpw` и `HostModule`; использует существующие `ApprovalHandler`, `ApprovalModeDefer`, `PendingApproval` (`StepInstanceID="policy:hitl"`, детерминированный `StepFingerprint`, `ArgsSHA256(finalArgs)`), `ApprovalGrant` replay с fail-closed проверкой и `AuditSink` без необходимости сборки отдельного `.mcpwm` бандла.
 
 ## 2026-12-17 (Доработка #17) — Спецификация скрытия тулов в Discovery и гарантий исключения `tools.denied_tools` (`ADR-011`, `REQ-014`: `TASK-045`..`TASK-046`)
 

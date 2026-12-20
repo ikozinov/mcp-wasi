@@ -3,8 +3,10 @@ package middleware
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
 	"crypto/subtle"
 	"encoding/base64"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -26,6 +28,9 @@ import (
 const (
 	maxAuditKeys      = 64
 	maxAuditValueSize = 1024
+
+	// PolicyHITLStepInstanceID is the fixed StepInstanceID for the built-in declarative policy HITL gate.
+	PolicyHITLStepInstanceID = "policy:hitl"
 )
 
 // ToolInvoker executes the target .mcpw tool after pre_call middleware succeeds.
@@ -33,18 +38,19 @@ type ToolInvoker func(ctx context.Context, finalArgs json.RawMessage) (abi.CallT
 
 // CallRequest carries tool metadata, caller meta, session ID, and arguments into Engine.ExecuteCall.
 type CallRequest struct {
-	CallID          string
-	SessionID       string
-	ModuleID        string
-	Tool            string
-	RawTool         string
-	EffectiveScopes []string
-	Tags            []string
-	Args            json.RawMessage
-	Meta            abi.MWCallMeta
-	SpillRule       pkgmw.SpillRule
-	ApprovalGrant   *pkgmw.ApprovalGrant
-	DryRun          bool
+	CallID             string
+	SessionID          string
+	ModuleID           string
+	Tool               string
+	RawTool            string
+	EffectiveScopes    []string
+	Tags               []string
+	Args               json.RawMessage
+	Meta               abi.MWCallMeta
+	SpillRule          pkgmw.SpillRule
+	ApprovalGrant      *pkgmw.ApprovalGrant
+	PolicyApprovalRule string
+	DryRun             bool
 }
 
 // CallResult is returned by Engine.ExecuteCall.
@@ -516,6 +522,184 @@ func (e *Engine) runPreCallPhase(ctx context.Context, st *callExecutionState) {
 			return
 		}
 	}
+	if st.req.PolicyApprovalRule != "" {
+		if stop := e.runPolicyHITLGate(ctx, st); stop {
+			st.shortCircuit = true
+		}
+	}
+}
+
+func policyHITLFingerprint(moduleID, rawTool, rule string) string {
+	sum := sha256.Sum256([]byte("policy:hitl:v1:" + moduleID + ":" + rawTool + ":" + rule))
+	return hex.EncodeToString(sum[:])
+}
+
+func policyHITLRiskLevel(rule string) string {
+	if strings.Contains(rule, "delete") || strings.Contains(rule, "admin") {
+		return "high"
+	}
+	return "medium"
+}
+
+func (e *Engine) runPolicyHITLGate(ctx context.Context, st *callExecutionState) bool {
+	rule := st.req.PolicyApprovalRule
+	stepFP := policyHITLFingerprint(st.req.ModuleID, st.req.RawTool, rule)
+	st.fingerprints = append(st.fingerprints, pkgmw.StepFingerprint{
+		InstanceID:  PolicyHITLStepInstanceID,
+		Fingerprint: stepFP,
+	})
+	st.auditTags["policy_hitl_rule"] = rule
+
+	if grant := st.req.ApprovalGrant; grant != nil && !st.grantUsed {
+		return e.consumePolicyHITLGrant(ctx, st, stepFP, grant)
+	}
+
+	meta := mergeMetaTaints(st.req.Meta, st.store.Taints(st.sid))
+	reason := fmt.Sprintf("policy requires approval for %s (%s)", st.req.Tool, rule)
+	approvalCtx := &abi.MWApprovalContext{
+		RiskLevel: policyHITLRiskLevel(rule),
+		Summary:   reason,
+		Details: map[string]string{
+			"gate":      PolicyHITLStepInstanceID,
+			"module_id": st.req.ModuleID,
+			"raw_tool":  st.req.RawTool,
+			"rule":      rule,
+		},
+	}
+
+	dec, appErr := e.approval.RequestApproval(ctx, pkgmw.ApprovalRequest{
+		CallID:          st.callID,
+		SessionID:       st.req.SessionID,
+		InstanceID:      PolicyHITLStepInstanceID,
+		ModuleID:        st.req.ModuleID,
+		Tool:            st.req.Tool,
+		RawTool:         st.req.RawTool,
+		Reason:          reason,
+		Args:            slices.Clone(st.currentArgs),
+		StepFingerprint: stepFP,
+		Approval:        approvalCtx,
+		Meta:            meta,
+	})
+	if appErr != nil {
+		st.auditTags["policy_hitl"] = "rejected"
+		st.resp, st.callOrigin = approvalFailureResponse(dec, appErr)
+		return true
+	}
+
+	switch dec.EffectiveMode() {
+	case pkgmw.ApprovalModeApprove:
+		st.auditTags["policy_hitl"] = "approved"
+		recordApprovedBy(st.auditTags, dec.ApprovedBy, pkgmw.ApprovalModeApprove)
+		return false
+
+	case pkgmw.ApprovalModeDryRun:
+		st.dryRun = true
+		st.auditTags["dry_run"] = "true"
+		st.auditTags["policy_hitl"] = "dry_run"
+		recordApprovedBy(st.auditTags, dec.ApprovedBy, pkgmw.ApprovalModeDryRun)
+		return false
+
+	case pkgmw.ApprovalModeDefer:
+		canon := pkgmw.CanonicalJSON(st.currentArgs)
+		st.auditTags["policy_hitl"] = "pending"
+		st.pendingApproval = &pkgmw.PendingApproval{
+			CallID:          st.callID,
+			SessionID:       st.req.SessionID,
+			ModuleID:        st.req.ModuleID,
+			Tool:            st.req.Tool,
+			RawTool:         st.req.RawTool,
+			StepInstanceID:  PolicyHITLStepInstanceID,
+			StepFingerprint: stepFP,
+			CanonicalArgs:   canon,
+			ArgsSHA256:      pkgmw.ArgsSHA256(canon),
+			Reason:          reason,
+			Approval:        approvalCtx,
+			Meta:            meta,
+		}
+		st.resp = buildPendingApprovalResponse(dec.Message, reason)
+		st.callOrigin = abi.MWOriginApprovalPending
+		return true
+
+	case pkgmw.ApprovalModeReject:
+		st.auditTags["policy_hitl"] = "rejected"
+		st.resp, st.callOrigin = approvalFailureResponse(dec, nil)
+		return true
+
+	default:
+		st.auditTags["policy_hitl"] = "rejected"
+		st.resp, st.callOrigin = approvalFailureResponse(dec, nil)
+		return true
+	}
+}
+
+func (e *Engine) consumePolicyHITLGrant(
+	ctx context.Context,
+	st *callExecutionState,
+	stepFP string,
+	grant *pkgmw.ApprovalGrant,
+) bool {
+	if mismatch := verifyPolicyHITLGrant(st.req.Tool, st.currentArgs, stepFP, grant); mismatch != "" {
+		msg := "APPROVAL_GRANT_MISMATCH: " + mismatch
+		e.recordAlert(ctx, st.callID, st.req.SessionID, PolicyHITLStepInstanceID, st.req.ModuleID, st.req.Tool, st.req.RawTool, msg)
+		st.auditTags["policy_hitl"] = "rejected"
+		st.resp = makeErrorToolResponse(msg)
+		st.callOrigin = abi.MWOriginApprovalRejected
+		return true
+	}
+
+	st.grantUsed = true
+	switch grant.Mode {
+	case pkgmw.ApprovalModeApprove:
+		st.auditTags["policy_hitl"] = "approved"
+		recordApprovedBy(st.auditTags, grant.ApprovedBy, pkgmw.ApprovalModeApprove)
+		return false
+
+	case pkgmw.ApprovalModeDryRun:
+		st.dryRun = true
+		st.auditTags["dry_run"] = "true"
+		st.auditTags["policy_hitl"] = "dry_run"
+		recordApprovedBy(st.auditTags, grant.ApprovedBy, pkgmw.ApprovalModeDryRun)
+		return false
+
+	case pkgmw.ApprovalModeReject:
+		st.auditTags["policy_hitl"] = "rejected"
+		recordApprovedBy(st.auditTags, grant.ApprovedBy, pkgmw.ApprovalModeReject)
+		st.resp = makeErrorToolResponse("APPROVAL_REJECTED: tool execution rejected by approval grant")
+		st.callOrigin = abi.MWOriginApprovalRejected
+		return true
+
+	case pkgmw.ApprovalModeDefer:
+		return e.rejectPolicyHITLGrantMode(ctx, st, grant.Mode)
+
+	default:
+		return e.rejectPolicyHITLGrantMode(ctx, st, grant.Mode)
+	}
+}
+
+func (e *Engine) rejectPolicyHITLGrantMode(ctx context.Context, st *callExecutionState, mode pkgmw.ApprovalMode) bool {
+	msg := fmt.Sprintf("APPROVAL_GRANT_MISMATCH: unsupported grant mode %q", mode)
+	e.recordAlert(ctx, st.callID, st.req.SessionID, PolicyHITLStepInstanceID, st.req.ModuleID, st.req.Tool, st.req.RawTool, msg)
+	st.auditTags["policy_hitl"] = "rejected"
+	st.resp = makeErrorToolResponse(msg)
+	st.callOrigin = abi.MWOriginApprovalRejected
+	return true
+}
+
+func verifyPolicyHITLGrant(tool string, currentArgs json.RawMessage, stepFP string, grant *pkgmw.ApprovalGrant) string {
+	if grant.StepInstanceID != PolicyHITLStepInstanceID {
+		return fmt.Sprintf("step instance mismatch (grant=%q, expected=%q)", grant.StepInstanceID, PolicyHITLStepInstanceID)
+	}
+	if grant.Tool != tool {
+		return fmt.Sprintf("tool mismatch (grant=%q, actual=%q)", grant.Tool, tool)
+	}
+	if subtle.ConstantTimeCompare([]byte(grant.StepFingerprint), []byte(stepFP)) != 1 {
+		return "policy step fingerprint mismatch"
+	}
+	actualSHA := pkgmw.ArgsSHA256(currentArgs)
+	if subtle.ConstantTimeCompare([]byte(grant.ArgsSHA256), []byte(actualSHA)) != 1 {
+		return "arguments SHA-256 mismatch"
+	}
+	return ""
 }
 
 func (e *Engine) executePreCallStep(

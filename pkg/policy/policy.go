@@ -91,11 +91,13 @@ type ModulePolicy struct {
 
 // ToolsPolicy configures scope-based and name-based tool access control.
 type ToolsPolicy struct {
-	Mode          string   `yaml:"mode,omitempty"`
-	AllowedScopes []string `yaml:"allowed_scopes,omitempty"`
-	DeniedScopes  []string `yaml:"denied_scopes,omitempty"`
-	AllowedTools  []string `yaml:"allowed_tools,omitempty"`
-	DeniedTools   []string `yaml:"denied_tools,omitempty"`
+	Mode           string   `yaml:"mode,omitempty"`
+	AllowedScopes  []string `yaml:"allowed_scopes,omitempty"`
+	DeniedScopes   []string `yaml:"denied_scopes,omitempty"`
+	AllowedTools   []string `yaml:"allowed_tools,omitempty"`
+	DeniedTools    []string `yaml:"denied_tools,omitempty"`
+	ApprovalScopes []string `yaml:"approval_scopes,omitempty"`
+	ApprovalTools  []string `yaml:"approval_tools,omitempty"`
 }
 
 // EffectiveToolsPolicy holds resolved, validated tool access rules for a module.
@@ -104,6 +106,8 @@ type EffectiveToolsPolicy struct {
 	DeniedScopes     []string
 	AllowedTools     []string
 	DeniedTools      []string
+	ApprovalScopes   []string
+	ApprovalTools    []string
 	ReadOnlyOverride bool
 }
 

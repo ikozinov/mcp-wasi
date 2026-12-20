@@ -74,6 +74,15 @@ func ValidateToolPattern(pattern string) error {
 	return nil
 }
 
+func validatePatterns(prefix, field string, patterns []string, validate func(string) error) error {
+	for _, p := range patterns {
+		if err := validate(p); err != nil {
+			return fmt.Errorf("%s %s: %w", prefix, field, err)
+		}
+	}
+	return nil
+}
+
 func validateToolsPolicy(prefix string, tp ToolsPolicy) error {
 	mode := strings.TrimSpace(tp.Mode)
 	switch mode {
@@ -84,24 +93,21 @@ func validateToolsPolicy(prefix string, tp ToolsPolicy) error {
 	if mode != "" && tp.AllowedScopes != nil {
 		return fmt.Errorf("%s: tools.mode and tools.allowed_scopes are mutually exclusive", prefix)
 	}
-	for _, p := range tp.AllowedScopes {
-		if err := ValidateScopePattern(p); err != nil {
-			return fmt.Errorf("%s allowed_scopes: %w", prefix, err)
-		}
+	checks := []struct {
+		field    string
+		patterns []string
+		validate func(string) error
+	}{
+		{"allowed_scopes", tp.AllowedScopes, ValidateScopePattern},
+		{"denied_scopes", tp.DeniedScopes, ValidateScopePattern},
+		{"allowed_tools", tp.AllowedTools, ValidateToolPattern},
+		{"denied_tools", tp.DeniedTools, ValidateToolPattern},
+		{"approval_scopes", tp.ApprovalScopes, ValidateScopePattern},
+		{"approval_tools", tp.ApprovalTools, ValidateToolPattern},
 	}
-	for _, p := range tp.DeniedScopes {
-		if err := ValidateScopePattern(p); err != nil {
-			return fmt.Errorf("%s denied_scopes: %w", prefix, err)
-		}
-	}
-	for _, p := range tp.AllowedTools {
-		if err := ValidateToolPattern(p); err != nil {
-			return fmt.Errorf("%s allowed_tools: %w", prefix, err)
-		}
-	}
-	for _, p := range tp.DeniedTools {
-		if err := ValidateToolPattern(p); err != nil {
-			return fmt.Errorf("%s denied_tools: %w", prefix, err)
+	for _, c := range checks {
+		if err := validatePatterns(prefix, c.field, c.patterns, c.validate); err != nil {
+			return err
 		}
 	}
 	return nil
@@ -123,9 +129,11 @@ func resolveDefaultToolsPolicy(tp ToolsPolicy) (EffectiveToolsPolicy, error) {
 		return EffectiveToolsPolicy{}, err
 	}
 	eff := EffectiveToolsPolicy{
-		DeniedScopes: slices.Clone(tp.DeniedScopes),
-		AllowedTools: slices.Clone(tp.AllowedTools),
-		DeniedTools:  slices.Clone(tp.DeniedTools),
+		DeniedScopes:   slices.Clone(tp.DeniedScopes),
+		AllowedTools:   slices.Clone(tp.AllowedTools),
+		DeniedTools:    slices.Clone(tp.DeniedTools),
+		ApprovalScopes: slices.Clone(tp.ApprovalScopes),
+		ApprovalTools:  slices.Clone(tp.ApprovalTools),
 	}
 	mode := strings.TrimSpace(tp.Mode)
 	switch {
@@ -149,6 +157,8 @@ func ResolveModuleToolsPolicy(id string, tp ToolsPolicy, defs EffectiveToolsPoli
 		DeniedScopes:     slices.Clone(defs.DeniedScopes),
 		AllowedTools:     slices.Clone(defs.AllowedTools),
 		DeniedTools:      slices.Clone(defs.DeniedTools),
+		ApprovalScopes:   slices.Clone(defs.ApprovalScopes),
+		ApprovalTools:    slices.Clone(defs.ApprovalTools),
 		ReadOnlyOverride: defs.ReadOnlyOverride,
 	}
 	mode := strings.TrimSpace(tp.Mode)
@@ -167,7 +177,32 @@ func ResolveModuleToolsPolicy(id string, tp ToolsPolicy, defs EffectiveToolsPoli
 	if tp.DeniedTools != nil {
 		eff.DeniedTools = slices.Clone(tp.DeniedTools)
 	}
+	if tp.ApprovalScopes != nil {
+		eff.ApprovalScopes = slices.Clone(tp.ApprovalScopes)
+	}
+	if tp.ApprovalTools != nil {
+		eff.ApprovalTools = slices.Clone(tp.ApprovalTools)
+	}
 	return eff, nil
+}
+
+// RequiresApproval reports whether an allowed tool requires human-in-the-loop
+// approval based on ApprovalTools (matched against rawTool) or ApprovalScopes
+// (matched against effectiveScopes). Returns ("tool:<pattern>") or ("scope:<pattern>").
+func (p EffectiveToolsPolicy) RequiresApproval(rawTool string, effectiveScopes []string) (bool, string) {
+	for _, pat := range p.ApprovalTools {
+		if ok, err := path.Match(pat, rawTool); err == nil && ok {
+			return true, "tool:" + pat
+		}
+	}
+	for _, pat := range p.ApprovalScopes {
+		for _, scope := range effectiveScopes {
+			if ok, err := path.Match(pat, scope); err == nil && ok {
+				return true, "scope:" + pat
+			}
+		}
+	}
+	return false, ""
 }
 
 // ScopeAllowed reports whether a concrete scope is permitted under this EffectiveToolsPolicy.

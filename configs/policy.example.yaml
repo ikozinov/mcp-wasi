@@ -26,6 +26,15 @@ defaults:
   max_http_response_mb: 32
   tools:
     mode: "ro" # "ro" (default) | "rw" | "full"
+    # Declarative HITL gate (REQ-015 / ADR-013): requires ApprovalHandler confirmation
+    # for matching allowed tools/scopes without a custom .mcpwm bundle.
+    # approval_scopes:
+    #   - "*:write"
+    #   - "write"
+    #   - "*:delete"
+    #   - "delete"
+    # approval_tools:
+    #   - "edit_note"
   # Artifact Spill & File Offload (REQ-013 / ADR-012):
   # spill:
   #   backend: "none"                    # "none" (default) | "mcp_resource" | "filesystem"
@@ -54,6 +63,8 @@ modules:
     # tools:
     #   mode: "rw" # or granular: allowed_scopes: ["read", "*:read", "comments:write"]
     #   denied_scopes: ["*:delete"]
+    #   approval_scopes: [] # explicit empty list clears inherited defaults.tools.approval_scopes
+    #   approval_tools: []  # explicit empty list clears inherited defaults.tools.approval_tools
 
     config:
       CONFLUENCE_URL:

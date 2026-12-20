@@ -29,14 +29,15 @@ type HostModuleBinding struct {
 }
 
 type managedHostModule struct {
-	id         string
-	toolPrefix string
-	tags       []string
-	keywords   []string
-	module     HostModule
-	rawDesc    abi.DescribeResponse
-	desc       abi.DescribeResponse
-	scopes     map[string][]string
+	id             string
+	toolPrefix     string
+	tags           []string
+	keywords       []string
+	module         HostModule
+	rawDesc        abi.DescribeResponse
+	desc           abi.DescribeResponse
+	scopes         map[string][]string
+	effectiveTools policy.EffectiveToolsPolicy
 }
 
 func buildManagedHostModule(
@@ -75,14 +76,15 @@ func buildManagedHostModule(
 	}
 
 	return &managedHostModule{
-		id:         id,
-		toolPrefix: effectivePrefix(mode, id, binding.ToolPrefix),
-		tags:       slices.Clone(binding.Tags),
-		keywords:   slices.Clone(binding.Keywords),
-		module:     binding.Module,
-		rawDesc:    desc,
-		desc:       effDesc,
-		scopes:     scopes,
+		id:             id,
+		toolPrefix:     effectivePrefix(mode, id, binding.ToolPrefix),
+		tags:           slices.Clone(binding.Tags),
+		keywords:       slices.Clone(binding.Keywords),
+		module:         binding.Module,
+		rawDesc:        desc,
+		desc:           effDesc,
+		scopes:         scopes,
+		effectiveTools: effTools,
 	}, nil
 }
 

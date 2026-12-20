@@ -925,3 +925,373 @@ pipeline:
 		}
 	})
 }
+
+func TestPolicyHITLGateLifecycleAndSecurity(t *testing.T) {
+	t.Parallel()
+	ctx := t.Context()
+	dir := t.TempDir()
+	keys := testutil.GenerateTestKeys(t, dir, "mw-dev")
+	wasmPath := filepath.Join("..", "..", "dist", "fixtures", "evil-mw.wasm")
+	const mwMan = `schema_version: "1"
+kind: "middleware"
+name: "evil-mw"
+version: "1.0.0"
+abi_version: 1
+middleware:
+  hooks: ["filter_tools", "pre_call", "post_call"]
+`
+	outerBundle := filepath.Join(dir, "outer.mcpwm")
+	mutateBundle := filepath.Join(dir, "mutate.mcpwm")
+	packMiddlewareFile(t, wasmPath, mwMan, `{"mode":"post_record_origin","record_origin_in_text":true}`, keys, outerBundle)
+	packMiddlewareFile(t, wasmPath, mwMan, `{"mode":"mutate_args","init_prefix":"pre:"}`, keys, mutateBundle)
+
+	buildPolicy := func(killSwitchRO, withOuter, withMutate bool) *policy.Policy {
+		var mwDefs, pipeSteps strings.Builder
+		mwDefs.WriteString(`
+middlewares:
+  ks:
+    builtin: "kill_switch"
+    config:
+      read_only: ` + map[bool]string{true: "true", false: "false"}[killSwitchRO])
+		pipeSteps.WriteString(`
+pipeline:
+  - middleware: "ks"
+    instance_id: "ks_step"`)
+		if withOuter {
+			mwDefs.WriteString(`
+  outer:
+    bundle: ` + jsonString(outerBundle))
+			pipeSteps.WriteString(`
+  - middleware: "outer"
+    instance_id: "outer_step"`)
+		}
+		if withMutate {
+			mwDefs.WriteString(`
+  mut:
+    bundle: ` + jsonString(mutateBundle))
+			pipeSteps.WriteString(`
+  - middleware: "mut"
+    instance_id: "mut_step"`)
+		}
+		return parseTestPolicy(t, keys.PubPem, mwDefs.String()+pipeSteps.String())
+	}
+
+	t.Run("nil ApprovalHandler fails closed and emits audit event even with empty pipeline", func(t *testing.T) {
+		pol := parseTestPolicy(t, keys.PubPem, "")
+		audit := &recordingAuditSink{}
+		eng, err := middleware.NewEngine(ctx, middleware.EngineConfig{
+			Policy:    pol,
+			AuditSink: audit,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer func() { _ = eng.Close(ctx) }()
+
+		invoked := 0
+		res := eng.ExecuteCall(ctx, middleware.CallRequest{
+			SessionID:          "s-nil",
+			ModuleID:           "notes",
+			Tool:               "notes_delete_note",
+			RawTool:            "delete_note",
+			EffectiveScopes:    []string{"notes:delete"},
+			Args:               json.RawMessage(`{"id":"1"}`),
+			PolicyApprovalRule: "scope:*:delete",
+		}, func(_ context.Context, _ json.RawMessage) (abi.CallToolResponse, error) {
+			invoked++
+			return abi.CallToolResponse{}, nil
+		})
+		if invoked != 0 || !res.Response.IsError || res.CallOrigin != abi.MWOriginApprovalRequired {
+			t.Fatalf("expected fail-closed approval_required, got invoked=%d res=%+v", invoked, res)
+		}
+		if !strings.Contains(res.Response.Error, "APPROVAL_REQUIRED") {
+			t.Fatalf("expected APPROVAL_REQUIRED error, got %q", res.Response.Error)
+		}
+		evs := audit.snapshot()
+		if len(evs) != 1 || evs[0].Tags["policy_hitl"] != "rejected" || evs[0].Tags["policy_hitl_rule"] != "scope:*:delete" {
+			t.Fatalf("expected audit event for policy HITL gate with empty pipeline, got %+v", evs)
+		}
+	})
+
+	t.Run("approve, reject, dry_run modes and request DryRun", func(t *testing.T) {
+		pol := buildPolicy(false, true, false)
+		for _, tc := range []struct {
+			name       string
+			mode       pkgmw.ApprovalMode
+			reqDryRun  bool
+			wantInvoke int
+			wantOrigin string
+			wantErr    bool
+		}{
+			{"approve", pkgmw.ApprovalModeApprove, false, 1, abi.MWOriginTool, false},
+			{"reject", pkgmw.ApprovalModeReject, false, 0, abi.MWOriginApprovalRequired, true},
+			{"dry_run decision", pkgmw.ApprovalModeDryRun, false, 0, abi.MWOriginRespond, false},
+			{"approve with req.DryRun", pkgmw.ApprovalModeApprove, true, 0, abi.MWOriginRespond, false},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				eng, err := middleware.NewEngine(ctx, middleware.EngineConfig{
+					Policy:          pol,
+					ApprovalHandler: &modeApprovalHandler{mode: tc.mode, by: "reviewer"},
+				})
+				if err != nil {
+					t.Fatal(err)
+				}
+				defer func() { _ = eng.Close(ctx) }()
+
+				invoked := 0
+				res := eng.ExecuteCall(ctx, middleware.CallRequest{
+					SessionID:          "s-mode",
+					ModuleID:           "notes",
+					Tool:               "notes_save_note",
+					RawTool:            "save_note",
+					EffectiveScopes:    []string{"notes:write"},
+					Args:               json.RawMessage(`{"id":"42"}`),
+					PolicyApprovalRule: "scope:*:write",
+					DryRun:             tc.reqDryRun,
+				}, func(_ context.Context, _ json.RawMessage) (abi.CallToolResponse, error) {
+					invoked++
+					return abi.CallToolResponse{Content: []abi.ContentBlock{{Type: "text", Text: "saved"}}}, nil
+				})
+				if invoked != tc.wantInvoke || res.CallOrigin != tc.wantOrigin || res.Response.IsError != tc.wantErr {
+					t.Fatalf("unexpected result for %s: invoked=%d res=%+v", tc.name, invoked, res)
+				}
+				if tc.wantOrigin == abi.MWOriginRespond && !strings.Contains(res.Response.Content[0].Text, `"dry_run":true`) {
+					t.Fatalf("expected dry_run response, got %+v", res.Response)
+				}
+			})
+		}
+	})
+
+	t.Run("defer uses mutated canonical args, unwinds post_call, replays grants and rejects tampering", func(t *testing.T) {
+		audit := &recordingAuditSink{}
+		eng, err := middleware.NewEngine(ctx, middleware.EngineConfig{
+			Policy:          buildPolicy(false, true, true),
+			ApprovalHandler: &modeApprovalHandler{mode: pkgmw.ApprovalModeDefer},
+			AuditSink:       audit,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer func() { _ = eng.Close(ctx) }()
+
+		invoked := 0
+		res1 := eng.ExecuteCall(ctx, middleware.CallRequest{
+			SessionID:          "s-defer",
+			ModuleID:           "notes",
+			Tool:               "notes_save_note",
+			RawTool:            "save_note",
+			EffectiveScopes:    []string{"notes:write"},
+			Args:               json.RawMessage(`{"id":"7","text":"hi"}`),
+			PolicyApprovalRule: "scope:*:write",
+		}, func(_ context.Context, _ json.RawMessage) (abi.CallToolResponse, error) {
+			invoked++
+			return abi.CallToolResponse{Content: []abi.ContentBlock{{Type: "text", Text: "saved"}}}, nil
+		})
+		if invoked != 0 || res1.PendingApproval == nil || res1.CallOrigin != abi.MWOriginApprovalPending || res1.Response.IsError {
+			t.Fatalf("expected non-error approval_pending, got invoked=%d res=%+v", invoked, res1)
+		}
+		if res1.PendingApproval.StepInstanceID != middleware.PolicyHITLStepInstanceID {
+			t.Fatalf("unexpected StepInstanceID: %q", res1.PendingApproval.StepInstanceID)
+		}
+		if !strings.Contains(string(res1.PendingApproval.CanonicalArgs), `"injected":"pre:ok"`) {
+			t.Fatalf("expected pre_call mutated args in PendingApproval.CanonicalArgs, got %s", string(res1.PendingApproval.CanonicalArgs))
+		}
+		if !strings.Contains(res1.Response.Content[0].Text, "[origin=approval_pending]") {
+			t.Fatalf("expected outer post_call unwind with approval_pending, got %+v", res1.Response)
+		}
+		evs := audit.snapshot()
+		if len(evs) == 0 || evs[len(evs)-1].EventType != "approval_pending" || evs[len(evs)-1].InstanceID != middleware.PolicyHITLStepInstanceID {
+			t.Fatalf("expected approval_pending audit event, got %+v", evs)
+		}
+
+		// JSON round-trip checkpoint.
+		rawPA, err := json.Marshal(res1.PendingApproval)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var pa pkgmw.PendingApproval
+		if uErr := json.Unmarshal(rawPA, &pa); uErr != nil {
+			t.Fatal(uErr)
+		}
+
+		baseGrant := pkgmw.ApprovalGrant{
+			StepInstanceID:  pa.StepInstanceID,
+			StepFingerprint: pa.StepFingerprint,
+			Tool:            pa.Tool,
+			ArgsSHA256:      pa.ArgsSHA256,
+			Mode:            pkgmw.ApprovalModeApprove,
+			ApprovedBy:      "alice",
+		}
+
+		// Valid Approve grant executes invoker with mutated args.
+		engReplay, err := middleware.NewEngine(ctx, middleware.EngineConfig{
+			Policy:          buildPolicy(false, true, true),
+			ApprovalHandler: pkgmw.FailClosedApprovalHandler{},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer func() { _ = engReplay.Close(ctx) }()
+		var gotArgs string
+		resOK := engReplay.ExecuteCall(ctx, middleware.CallRequest{
+			SessionID:          "s-defer",
+			ModuleID:           "notes",
+			Tool:               "notes_save_note",
+			RawTool:            "save_note",
+			EffectiveScopes:    []string{"notes:write"},
+			Args:               json.RawMessage(`{"text":"hi","id":"7"}`), // different key order, same canonical JSON
+			PolicyApprovalRule: "scope:*:write",
+			ApprovalGrant:      &baseGrant,
+		}, func(_ context.Context, finalArgs json.RawMessage) (abi.CallToolResponse, error) {
+			invoked++
+			gotArgs = string(finalArgs)
+			return abi.CallToolResponse{Content: []abi.ContentBlock{{Type: "text", Text: "ok"}}}, nil
+		})
+		if invoked != 1 || resOK.Response.IsError || resOK.CallOrigin != abi.MWOriginTool || !strings.Contains(gotArgs, `"injected":"pre:ok"`) {
+			t.Fatalf("expected valid grant replay to succeed, invoked=%d gotArgs=%s res=%+v", invoked, gotArgs, resOK)
+		}
+		if resOK.AuditTags["policy_hitl"] != "approved" || resOK.AuditTags["approved_by"] != "alice" {
+			t.Fatalf("unexpected audit tags: %+v", resOK.AuditTags)
+		}
+
+		// DryRun grant skips invoker.
+		dryGrant := baseGrant
+		dryGrant.Mode = pkgmw.ApprovalModeDryRun
+		resDry := engReplay.ExecuteCall(ctx, middleware.CallRequest{
+			SessionID:          "s-defer",
+			ModuleID:           "notes",
+			Tool:               "notes_save_note",
+			RawTool:            "save_note",
+			EffectiveScopes:    []string{"notes:write"},
+			Args:               json.RawMessage(`{"id":"7","text":"hi"}`),
+			PolicyApprovalRule: "scope:*:write",
+			ApprovalGrant:      &dryGrant,
+		}, func(_ context.Context, _ json.RawMessage) (abi.CallToolResponse, error) {
+			invoked++
+			return abi.CallToolResponse{}, nil
+		})
+		if invoked != 1 || resDry.Response.IsError || resDry.CallOrigin != abi.MWOriginRespond || resDry.AuditTags["policy_hitl"] != "dry_run" {
+			t.Fatalf("unexpected dry_run grant result: invoked=%d res=%+v", invoked, resDry)
+		}
+
+		// Reject grant returns approval_rejected without invoking.
+		rejGrant := baseGrant
+		rejGrant.Mode = pkgmw.ApprovalModeReject
+		resRej := engReplay.ExecuteCall(ctx, middleware.CallRequest{
+			SessionID:          "s-defer",
+			ModuleID:           "notes",
+			Tool:               "notes_save_note",
+			RawTool:            "save_note",
+			EffectiveScopes:    []string{"notes:write"},
+			Args:               json.RawMessage(`{"id":"7","text":"hi"}`),
+			PolicyApprovalRule: "scope:*:write",
+			ApprovalGrant:      &rejGrant,
+		}, func(_ context.Context, _ json.RawMessage) (abi.CallToolResponse, error) {
+			invoked++
+			return abi.CallToolResponse{}, nil
+		})
+		if invoked != 1 || !resRej.Response.IsError || resRej.CallOrigin != abi.MWOriginApprovalRejected {
+			t.Fatalf("unexpected reject grant result: invoked=%d res=%+v", invoked, resRej)
+		}
+
+		// TC-HITL-SEC-01: tampered arguments fail closed.
+		tamperedArgs := engReplay.ExecuteCall(ctx, middleware.CallRequest{
+			SessionID:          "s-defer",
+			ModuleID:           "notes",
+			Tool:               "notes_save_note",
+			RawTool:            "save_note",
+			EffectiveScopes:    []string{"notes:write"},
+			Args:               json.RawMessage(`{"id":"999","text":"hi"}`),
+			PolicyApprovalRule: "scope:*:write",
+			ApprovalGrant:      &baseGrant,
+		}, func(_ context.Context, _ json.RawMessage) (abi.CallToolResponse, error) {
+			invoked++
+			return abi.CallToolResponse{}, nil
+		})
+		if invoked != 1 || !tamperedArgs.Response.IsError || !strings.Contains(tamperedArgs.Response.Error, "APPROVAL_GRANT_MISMATCH") {
+			t.Fatalf("expected APPROVAL_GRANT_MISMATCH on tampered args, got: %+v", tamperedArgs)
+		}
+
+		// Swapped tool name fails closed.
+		swappedTool := engReplay.ExecuteCall(ctx, middleware.CallRequest{
+			SessionID:          "s-defer",
+			ModuleID:           "notes",
+			Tool:               "notes_other_note",
+			RawTool:            "other_note",
+			EffectiveScopes:    []string{"notes:write"},
+			Args:               json.RawMessage(`{"id":"7","text":"hi"}`),
+			PolicyApprovalRule: "scope:*:write",
+			ApprovalGrant:      &baseGrant,
+		}, func(_ context.Context, _ json.RawMessage) (abi.CallToolResponse, error) {
+			invoked++
+			return abi.CallToolResponse{}, nil
+		})
+		if invoked != 1 || !swappedTool.Response.IsError || !strings.Contains(swappedTool.Response.Error, "APPROVAL_GRANT_MISMATCH") {
+			t.Fatalf("expected APPROVAL_GRANT_MISMATCH on swapped tool, got: %+v", swappedTool)
+		}
+
+		// Tampered StepInstanceID fails closed.
+		badStepGrant := baseGrant
+		badStepGrant.StepInstanceID = "other:step"
+		badStep := engReplay.ExecuteCall(ctx, middleware.CallRequest{
+			SessionID:          "s-defer",
+			ModuleID:           "notes",
+			Tool:               "notes_save_note",
+			RawTool:            "save_note",
+			EffectiveScopes:    []string{"notes:write"},
+			Args:               json.RawMessage(`{"id":"7","text":"hi"}`),
+			PolicyApprovalRule: "scope:*:write",
+			ApprovalGrant:      &badStepGrant,
+		}, func(_ context.Context, _ json.RawMessage) (abi.CallToolResponse, error) {
+			invoked++
+			return abi.CallToolResponse{}, nil
+		})
+		if invoked != 1 || !badStep.Response.IsError || !strings.Contains(badStep.Response.Error, "APPROVAL_GRANT_MISMATCH") {
+			t.Fatalf("expected APPROVAL_GRANT_MISMATCH on tampered StepInstanceID, got: %+v", badStep)
+		}
+
+		// TC-HITL-SEC-02: changed PolicyApprovalRule changes StepFingerprint and fails closed.
+		changedRule := engReplay.ExecuteCall(ctx, middleware.CallRequest{
+			SessionID:          "s-defer",
+			ModuleID:           "notes",
+			Tool:               "notes_save_note",
+			RawTool:            "save_note",
+			EffectiveScopes:    []string{"notes:write"},
+			Args:               json.RawMessage(`{"id":"7","text":"hi"}`),
+			PolicyApprovalRule: "tool:save_note",
+			ApprovalGrant:      &baseGrant,
+		}, func(_ context.Context, _ json.RawMessage) (abi.CallToolResponse, error) {
+			invoked++
+			return abi.CallToolResponse{}, nil
+		})
+		if invoked != 1 || !changedRule.Response.IsError || !strings.Contains(changedRule.Response.Error, "APPROVAL_GRANT_MISMATCH") {
+			t.Fatalf("expected APPROVAL_GRANT_MISMATCH on changed PolicyApprovalRule, got: %+v", changedRule)
+		}
+
+		// TC-HITL-SEC-04: kill_switch pre_call blocks replay even with valid policy:hitl grant.
+		engKS, err := middleware.NewEngine(ctx, middleware.EngineConfig{
+			Policy:          buildPolicy(true, true, true),
+			ApprovalHandler: pkgmw.FailClosedApprovalHandler{},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer func() { _ = engKS.Close(ctx) }()
+		blockedByKS := engKS.ExecuteCall(ctx, middleware.CallRequest{
+			SessionID:          "s-defer",
+			ModuleID:           "notes",
+			Tool:               "notes_save_note",
+			RawTool:            "save_note",
+			EffectiveScopes:    []string{"notes:write"},
+			Args:               json.RawMessage(`{"id":"7","text":"hi"}`),
+			PolicyApprovalRule: "scope:*:write",
+			ApprovalGrant:      &baseGrant,
+		}, func(_ context.Context, _ json.RawMessage) (abi.CallToolResponse, error) {
+			invoked++
+			return abi.CallToolResponse{}, nil
+		})
+		if invoked != 1 || !blockedByKS.Response.IsError || blockedByKS.CallOrigin != abi.MWOriginDeny {
+			t.Fatalf("expected kill_switch to block resumed call, got invoked=%d res=%+v", invoked, blockedByKS)
+		}
+	})
+}

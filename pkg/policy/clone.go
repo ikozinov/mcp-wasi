@@ -105,6 +105,8 @@ func cloneToolsPolicy(tp ToolsPolicy) ToolsPolicy {
 	tp.DeniedScopes = slices.Clone(tp.DeniedScopes)
 	tp.AllowedTools = slices.Clone(tp.AllowedTools)
 	tp.DeniedTools = slices.Clone(tp.DeniedTools)
+	tp.ApprovalScopes = slices.Clone(tp.ApprovalScopes)
+	tp.ApprovalTools = slices.Clone(tp.ApprovalTools)
 	return tp
 }
 
@@ -113,6 +115,8 @@ func cloneEffectiveToolsPolicy(eff EffectiveToolsPolicy) EffectiveToolsPolicy {
 	eff.DeniedScopes = slices.Clone(eff.DeniedScopes)
 	eff.AllowedTools = slices.Clone(eff.AllowedTools)
 	eff.DeniedTools = slices.Clone(eff.DeniedTools)
+	eff.ApprovalScopes = slices.Clone(eff.ApprovalScopes)
+	eff.ApprovalTools = slices.Clone(eff.ApprovalTools)
 	return eff
 }
 

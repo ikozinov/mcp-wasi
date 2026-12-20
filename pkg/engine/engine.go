@@ -105,6 +105,7 @@ type exposedToolEntry struct {
 	rawName         string
 	spec            abi.ToolSpec
 	effectiveScopes []string
+	approvalRule    string
 	tags            []string
 	slot            *updater.ModuleSlot
 	hostMod         HostModule
@@ -463,11 +464,13 @@ func (e *Engine) rebuildCatalogLocked() {
 			combinedKeywords := combineUniqueStrings(tool.Keywords, modPol.Keywords, modPol.ToolKeywords[tool.Name])
 			td := buildToolDescriptor(exposedName, ms.id, tool, effScopes, combinedTags, combinedKeywords, false)
 			base = append(base, td)
+			_, approvalRule := modPol.EffectiveTools.RequiresApproval(tool.Name, effScopes)
 			nextExposed[exposedName] = exposedToolEntry{
 				moduleID:        ms.id,
 				rawName:         tool.Name,
 				spec:            tool,
 				effectiveScopes: slices.Clone(effScopes),
+				approvalRule:    approvalRule,
 				tags:            combinedTags,
 				slot:            ms.slot,
 			}
@@ -495,11 +498,13 @@ func (e *Engine) rebuildCatalogLocked() {
 			combinedKeywords := combineUniqueStrings(tool.Keywords, hm.keywords)
 			td := buildToolDescriptor(exposedName, hm.id, tool, effScopes, combinedTags, combinedKeywords, true)
 			base = append(base, td)
+			_, approvalRule := hm.effectiveTools.RequiresApproval(tool.Name, effScopes)
 			nextExposed[exposedName] = exposedToolEntry{
 				moduleID:        hm.id,
 				rawName:         tool.Name,
 				spec:            tool,
 				effectiveScopes: slices.Clone(effScopes),
+				approvalRule:    approvalRule,
 				tags:            combinedTags,
 				hostMod:         hm.module,
 			}
@@ -817,8 +822,9 @@ func (e *Engine) callRealTool(ctx context.Context, req CallRequest) CallResult {
 			MaxInlineBytes: maxInline,
 			PreviewBytes:   previewBytes,
 		},
-		ApprovalGrant: req.ApprovalGrant,
-		DryRun:        req.DryRun,
+		ApprovalGrant:      req.ApprovalGrant,
+		PolicyApprovalRule: em.approvalRule,
+		DryRun:             req.DryRun,
 	}, func(callCtx context.Context, finalArgs json.RawMessage) (abi.CallToolResponse, error) {
 		abiReq := abi.CallToolRequest{
 			Name:               em.rawName,

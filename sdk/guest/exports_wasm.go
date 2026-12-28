@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"math"
+	"runtime"
 	"sync"
 	"unsafe"
 
@@ -14,6 +15,15 @@ import (
 
 //go:wasmimport mcpwasi http_request
 func hostHTTPRequest(reqPtr, reqLen uint32) uint64
+
+//go:wasmimport mcpwasi http_open
+func hostHTTPOpen(reqPtr, reqLen uint32) uint64
+
+//go:wasmimport mcpwasi http_read
+func hostHTTPRead(streamID, dstPtr, dstLen, timeoutMS uint32) uint64
+
+//go:wasmimport mcpwasi http_close
+func hostHTTPClose(streamID uint32)
 
 //go:wasmimport mcpwasi config_get
 func hostConfigGet(keyPtr, keyLen uint32) uint64
@@ -235,4 +245,35 @@ func DoHTTP(req abi.HTTPRequest) (abi.HTTPResponse, error) {
 		return resp, errors.New(resp.Error)
 	}
 	return resp, nil
+}
+
+func rawHTTPOpen(req abi.HTTPRequest) (abi.HTTPOpenResponse, error) {
+	rawReq, err := json.Marshal(req)
+	if err != nil {
+		return abi.HTTPOpenResponse{}, err
+	}
+	packed := hostHTTPOpen(slicePtr(rawReq), lenU32(rawReq))
+	runtime.KeepAlive(rawReq)
+	rawResp, ok := readHostBuffer(packed)
+	if !ok {
+		return abi.HTTPOpenResponse{}, errors.New("host returned empty HTTP open response buffer")
+	}
+	var resp abi.HTTPOpenResponse
+	if err := json.Unmarshal(rawResp, &resp); err != nil {
+		return abi.HTTPOpenResponse{}, err
+	}
+	return resp, nil
+}
+
+func rawHTTPRead(streamID uint32, dst []byte, timeoutMS uint32) (uint32, uint32) {
+	if len(dst) == 0 {
+		return abi.HTTPReadOK, 0
+	}
+	packed := hostHTTPRead(streamID, slicePtr(dst), lenU32(dst), timeoutMS)
+	runtime.KeepAlive(dst)
+	return abi.UnpackPtrLen(packed)
+}
+
+func rawHTTPClose(streamID uint32) {
+	hostHTTPClose(streamID)
 }

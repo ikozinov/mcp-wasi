@@ -541,3 +541,122 @@ func TestCheckMiddleware(t *testing.T) {
 		})
 	}
 }
+
+func buildMinimalToolWithImport(importMod, importName string, params, results []byte) []byte {
+	var buf bytes.Buffer
+	buf.Write([]byte{0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00})
+
+	writeSec := func(id byte, payload []byte) {
+		buf.WriteByte(id)
+		writeULEB(&buf, uint32(len(payload)))
+		buf.Write(payload)
+	}
+
+	var typeSec bytes.Buffer
+	writeULEB(&typeSec, 7)
+	typeSec.Write([]byte{0x60, 0x00, 0x00})                   // 0: ()->()
+	typeSec.Write([]byte{0x60, 0x01, 0x7f, 0x01, 0x7f})       // 1: (i32)->(i32)
+	typeSec.Write([]byte{0x60, 0x02, 0x7f, 0x7f, 0x00})       // 2: (i32,i32)->()
+	typeSec.Write([]byte{0x60, 0x00, 0x01, 0x7f})             // 3: ()->(i32)
+	typeSec.Write([]byte{0x60, 0x00, 0x01, 0x7e})             // 4: ()->(i64)
+	typeSec.Write([]byte{0x60, 0x02, 0x7f, 0x7f, 0x01, 0x7e}) // 5: (i32,i32)->(i64)
+	typeSec.WriteByte(0x60)                                   // 6: custom import sig
+	writeULEB(&typeSec, uint32(len(params)))
+	typeSec.Write(params)
+	writeULEB(&typeSec, uint32(len(results)))
+	typeSec.Write(results)
+	writeSec(1, typeSec.Bytes())
+
+	var impSec bytes.Buffer
+	writeULEB(&impSec, 1)
+	writeStr(&impSec, importMod)
+	writeStr(&impSec, importName)
+	impSec.WriteByte(0x00)
+	writeULEB(&impSec, 6)
+	writeSec(2, impSec.Bytes())
+
+	funcTypes := []uint32{0, 1, 2, 3, 4, 5, 5}
+	var fnSec bytes.Buffer
+	writeULEB(&fnSec, uint32(len(funcTypes)))
+	for _, ft := range funcTypes {
+		writeULEB(&fnSec, ft)
+	}
+	writeSec(3, fnSec.Bytes())
+
+	writeSec(5, []byte{0x01, 0x00, 0x01})
+
+	names := []string{"_initialize", "mcp_alloc", "mcp_dealloc", "mcp_abi_version", "mcp_describe", "mcp_init", "mcp_call_tool"}
+	var expSec bytes.Buffer
+	writeULEB(&expSec, uint32(len(names)+1))
+	writeStr(&expSec, "memory")
+	expSec.WriteByte(0x02)
+	writeULEB(&expSec, 0)
+	for i, n := range names {
+		writeStr(&expSec, n)
+		expSec.WriteByte(0x00)
+		writeULEB(&expSec, uint32(i+1))
+	}
+	writeSec(7, expSec.Bytes())
+
+	var codeSec bytes.Buffer
+	writeULEB(&codeSec, uint32(len(funcTypes)))
+	for _, ft := range funcTypes {
+		var body bytes.Buffer
+		body.WriteByte(0x00)
+		switch ft {
+		case 1, 3:
+			body.Write([]byte{0x41, 0x00})
+		case 4, 5:
+			body.Write([]byte{0x42, 0x00})
+		}
+		body.WriteByte(0x0b)
+		writeULEB(&codeSec, uint32(body.Len()))
+		codeSec.Write(body.Bytes())
+	}
+	writeSec(10, codeSec.Bytes())
+	return buf.Bytes()
+}
+
+func TestCheckHTTPStreamingImports(t *testing.T) {
+	ctx := t.Context()
+
+	valid := []struct {
+		name    string
+		params  []byte
+		results []byte
+	}{
+		{"http_open", []byte{0x7f, 0x7f}, []byte{0x7e}},
+		{"http_read", []byte{0x7f, 0x7f, 0x7f, 0x7f}, []byte{0x7e}},
+		{"http_close", []byte{0x7f}, nil},
+	}
+	for _, tc := range valid {
+		t.Run("tool allows "+tc.name, func(t *testing.T) {
+			w := buildMinimalToolWithImport("mcpwasi", tc.name, tc.params, tc.results)
+			if _, err := wasmlint.Check(ctx, w); err != nil {
+				t.Fatalf("expected %s allowed for tool module, got: %v", tc.name, err)
+			}
+		})
+
+		t.Run("tool rejects bad sig "+tc.name, func(t *testing.T) {
+			w := buildMinimalToolWithImport("mcpwasi", tc.name, nil, nil)
+			if _, err := wasmlint.Check(ctx, w); err == nil || !strings.Contains(err.Error(), "signature") {
+				t.Fatalf("expected signature mismatch for %s, got: %v", tc.name, err)
+			}
+		})
+
+		t.Run("middleware rejects "+tc.name+" (Zero I/O)", func(t *testing.T) {
+			w := buildMinimalMiddlewareWasm(struct {
+				includeStart  bool
+				includePre    bool
+				includePost   bool
+				includeFilter bool
+				importMod     string
+				importName    string
+				importTypeIdx uint32
+			}{includePre: true, importMod: "mcpwasi", importName: tc.name, importTypeIdx: 5})
+			if _, err := wasmlint.CheckMiddleware(ctx, w); err == nil || !strings.Contains(err.Error(), "Zero I/O") {
+				t.Fatalf("expected Zero I/O rejection for middleware importing %s, got: %v", tc.name, err)
+			}
+		})
+	}
+}

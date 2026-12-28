@@ -125,3 +125,91 @@ func TestHostCapabilitiesAndArtifactsABIRoundTrip(t *testing.T) {
 		}
 	})
 }
+
+func TestHTTPStreamingABIRoundTrip(t *testing.T) {
+	t.Parallel()
+
+	t.Run("HostCapabilities.HTTPStreaming and legacy decoding", func(t *testing.T) {
+		t.Parallel()
+
+		legacy := abi.HostCapabilities{ArtifactSink: true}
+		rawLegacy, err := json.Marshal(legacy)
+		if err != nil {
+			t.Fatalf("Marshal legacy caps: %v", err)
+		}
+		if strings.Contains(string(rawLegacy), "http_streaming") {
+			t.Fatalf("expected http_streaming omitted when false, got %s", rawLegacy)
+		}
+
+		caps := abi.HostCapabilities{HTTPStreaming: true}
+		rawCaps, err := json.Marshal(caps)
+		if err != nil {
+			t.Fatalf("Marshal caps: %v", err)
+		}
+		var gotCaps abi.HostCapabilities
+		if uErr := json.Unmarshal(rawCaps, &gotCaps); uErr != nil {
+			t.Fatalf("Unmarshal caps: %v", uErr)
+		}
+		if !gotCaps.HTTPStreaming {
+			t.Fatalf("expected HTTPStreaming=true, got %+v", gotCaps)
+		}
+	})
+
+	t.Run("HTTPRequest timeouts and legacy compatibility", func(t *testing.T) {
+		t.Parallel()
+
+		req := abi.HTTPRequest{
+			Method:           "GET",
+			URL:              "https://example.com/events",
+			TimeoutMS:        5000,
+			HeadersTimeoutMS: 2000,
+			TotalTimeoutMS:   30000,
+		}
+		raw, err := json.Marshal(req)
+		if err != nil {
+			t.Fatalf("Marshal req: %v", err)
+		}
+		var got abi.HTTPRequest
+		if uErr := json.Unmarshal(raw, &got); uErr != nil {
+			t.Fatalf("Unmarshal req: %v", uErr)
+		}
+		if !reflect.DeepEqual(req, got) {
+			t.Fatalf("got %+v, want %+v", got, req)
+		}
+
+		var legacy abi.HTTPRequest
+		if uErr := json.Unmarshal([]byte(`{"method":"GET","url":"https://example.com"}`), &legacy); uErr != nil {
+			t.Fatalf("Unmarshal legacy req: %v", uErr)
+		}
+		if legacy.HeadersTimeoutMS != 0 || legacy.TotalTimeoutMS != 0 {
+			t.Fatalf("expected zero optional timeouts, got %+v", legacy)
+		}
+	})
+
+	t.Run("HTTPOpenResponse preserves content_length -1, 0, and positive", func(t *testing.T) {
+		t.Parallel()
+
+		for _, cl := range []int64{-1, 0, 42} {
+			resp := abi.HTTPOpenResponse{
+				StreamID:      7,
+				StatusCode:    200,
+				Headers:       map[string][]string{"Content-Type": {"text/event-stream"}},
+				ContentLength: cl,
+			}
+			raw, err := json.Marshal(resp)
+			if err != nil {
+				t.Fatalf("Marshal cl=%d: %v", cl, err)
+			}
+			if !strings.Contains(string(raw), `"content_length":`) {
+				t.Fatalf("expected content_length always serialized for cl=%d, got %s", cl, raw)
+			}
+			var got abi.HTTPOpenResponse
+			if uErr := json.Unmarshal(raw, &got); uErr != nil {
+				t.Fatalf("Unmarshal cl=%d: %v", cl, uErr)
+			}
+			if !reflect.DeepEqual(resp, got) {
+				t.Fatalf("cl=%d: got %+v, want %+v", cl, got, resp)
+			}
+		}
+	})
+}

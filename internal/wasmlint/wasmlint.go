@@ -88,6 +88,9 @@ var readResourceSig = fnSignature{
 
 var allowedHostImports = map[string]fnSignature{
 	abi.ImportHTTPRequest: {params: []api.ValueType{api.ValueTypeI32, api.ValueTypeI32}, results: []api.ValueType{api.ValueTypeI64}},
+	abi.ImportHTTPOpen:    {params: []api.ValueType{api.ValueTypeI32, api.ValueTypeI32}, results: []api.ValueType{api.ValueTypeI64}},
+	abi.ImportHTTPRead:    {params: []api.ValueType{api.ValueTypeI32, api.ValueTypeI32, api.ValueTypeI32, api.ValueTypeI32}, results: []api.ValueType{api.ValueTypeI64}},
+	abi.ImportHTTPClose:   {params: []api.ValueType{api.ValueTypeI32}},
 	abi.ImportConfigGet:   {params: []api.ValueType{api.ValueTypeI32, api.ValueTypeI32}, results: []api.ValueType{api.ValueTypeI64}},
 	abi.ImportReadHostBuf: {params: []api.ValueType{api.ValueTypeI32, api.ValueTypeI32, api.ValueTypeI32}, results: []api.ValueType{api.ValueTypeI32}},
 	abi.ImportLog:         {params: []api.ValueType{api.ValueTypeI32, api.ValueTypeI32, api.ValueTypeI32}},

@@ -274,6 +274,7 @@ func (e *Engine) newModuleSlot(id string, modPol policy.ModulePolicy) *updater.M
 	hostCaps := &abi.HostCapabilities{
 		ArtifactSink:   e.spillMgr != nil && e.spillMgr.sinkEnabledForModule(id, modPol.EffectiveSpill),
 		MaxInlineBytes: modPol.EffectiveSpill.MaxInlineBytes,
+		HTTPStreaming:  true,
 	}
 	return updater.NewModuleSlot(updater.SlotConfig{
 		ModuleID:         id,
@@ -805,6 +806,7 @@ func (e *Engine) callRealTool(ctx context.Context, req CallRequest) CallResult {
 	hostCaps := &abi.HostCapabilities{
 		ArtifactSink:   sinkEnabled,
 		MaxInlineBytes: maxInline,
+		HTTPStreaming:  true,
 	}
 
 	res := e.mwEngine.ExecuteCall(ctx, internalmw.CallRequest{

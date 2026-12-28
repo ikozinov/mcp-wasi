@@ -19,6 +19,7 @@ import (
 	"github.com/tetratelabs/wazero/imports/wasi_snapshot_preview1"
 
 	"github.com/ikozinov/mcp-wasi/internal/dlp"
+	"github.com/ikozinov/mcp-wasi/internal/httpbridge"
 	"github.com/ikozinov/mcp-wasi/pkg/abi"
 )
 
@@ -39,10 +40,11 @@ type Mount struct {
 
 // HostHandlers provides the host-side callbacks backing mcpwasi imports.
 type HostHandlers struct {
-	HTTP   func(ctx context.Context, req abi.HTTPRequest) abi.HTTPResponse
-	Config func(ctx context.Context, key string) (string, bool)
-	Log    func(ctx context.Context, level uint32, msg string)
-	Scrub  func(text string) string
+	HTTP     func(ctx context.Context, req abi.HTTPRequest) abi.HTTPResponse
+	HTTPOpen func(ctx context.Context, req abi.HTTPRequest) (*httpbridge.Stream, abi.HTTPOpenResponse)
+	Config   func(ctx context.Context, key string) (string, bool)
+	Log      func(ctx context.Context, level uint32, msg string)
+	Scrub    func(text string) string
 }
 
 // Config configures a wazero Reactor Module instance.
@@ -64,6 +66,7 @@ type Module struct {
 	rt       wazero.Runtime
 	compiled wazero.CompiledModule
 	bufs     *hostBufStore
+	streams  *httpStreamStore
 
 	callMu     sync.Mutex
 	closed     bool
@@ -100,7 +103,8 @@ func NewModule(ctx context.Context, wasmBytes []byte, cfg Config) (*Module, erro
 	}
 
 	bufs := newHostBufStore()
-	if err := instantiateHostModule(ctx, rt, bufs, cfg, logger); err != nil {
+	streams := newHTTPStreamStore()
+	if err := instantiateHostModule(ctx, rt, bufs, streams, cfg, logger); err != nil {
 		_ = rt.Close(ctx)
 		return nil, fmt.Errorf("instantiate mcpwasi host module: %w", err)
 	}
@@ -117,6 +121,7 @@ func NewModule(ctx context.Context, wasmBytes []byte, cfg Config) (*Module, erro
 		rt:       rt,
 		compiled: compiled,
 		bufs:     bufs,
+		streams:  streams,
 	}
 
 	if err := m.instantiateLocked(ctx); err != nil {
@@ -131,6 +136,7 @@ func instantiateHostModule(
 	ctx context.Context,
 	rt wazero.Runtime,
 	bufs *hostBufStore,
+	streams *httpStreamStore,
 	cfg Config,
 	logger *slog.Logger,
 ) error {
@@ -143,6 +149,30 @@ func instantiateHostModule(
 			stack[0] = handleHostHTTP(fnCtx, mod, bufs, cfg.Handlers, logger, reqPtr, reqLen)
 		}), []api.ValueType{api.ValueTypeI32, api.ValueTypeI32}, []api.ValueType{api.ValueTypeI64}).
 		Export(abi.ImportHTTPRequest)
+
+	builder.NewFunctionBuilder().
+		WithGoModuleFunction(api.GoModuleFunc(func(fnCtx context.Context, mod api.Module, stack []uint64) {
+			reqPtr := api.DecodeU32(stack[0])
+			reqLen := api.DecodeU32(stack[1])
+			stack[0] = handleHostHTTPOpen(fnCtx, mod, bufs, streams, cfg.Handlers, logger, reqPtr, reqLen)
+		}), []api.ValueType{api.ValueTypeI32, api.ValueTypeI32}, []api.ValueType{api.ValueTypeI64}).
+		Export(abi.ImportHTTPOpen)
+
+	builder.NewFunctionBuilder().
+		WithGoModuleFunction(api.GoModuleFunc(func(fnCtx context.Context, mod api.Module, stack []uint64) {
+			streamID := api.DecodeU32(stack[0])
+			dstPtr := api.DecodeU32(stack[1])
+			dstLen := api.DecodeU32(stack[2])
+			timeoutMS := api.DecodeU32(stack[3])
+			stack[0] = handleHostHTTPRead(fnCtx, mod, streams, cfg.Handlers, streamID, dstPtr, dstLen, timeoutMS)
+		}), []api.ValueType{api.ValueTypeI32, api.ValueTypeI32, api.ValueTypeI32, api.ValueTypeI32}, []api.ValueType{api.ValueTypeI64}).
+		Export(abi.ImportHTTPRead)
+
+	builder.NewFunctionBuilder().
+		WithGoModuleFunction(api.GoModuleFunc(func(_ context.Context, _ api.Module, stack []uint64) {
+			streams.Close(api.DecodeU32(stack[0]))
+		}), []api.ValueType{api.ValueTypeI32}, nil).
+		Export(abi.ImportHTTPClose)
 
 	builder.NewFunctionBuilder().
 		WithGoModuleFunction(api.GoModuleFunc(func(fnCtx context.Context, mod api.Module, stack []uint64) {
@@ -216,6 +246,127 @@ func executeHostHTTP(
 		return abi.HTTPResponse{Error: "http_request denied by policy: no HTTP capability enabled"}
 	}
 	return handlers.HTTP(ctx, req)
+}
+
+func handleHostHTTPOpen(
+	ctx context.Context,
+	mod api.Module,
+	bufs *hostBufStore,
+	streams *httpStreamStore,
+	handlers HostHandlers,
+	logger *slog.Logger,
+	reqPtr, reqLen uint32,
+) uint64 {
+	resp := executeHostHTTPOpen(ctx, mod, streams, handlers, reqPtr, reqLen)
+	if resp.Error != "" && handlers.Scrub != nil {
+		resp.Error = handlers.Scrub(resp.Error)
+	}
+	rawResp, err := json.Marshal(resp)
+	if err != nil {
+		logger.ErrorContext(ctx, "failed to marshal HTTPOpenResponse", "error", err.Error())
+		return 0
+	}
+	handle, ok := bufs.Put(rawResp)
+	if !ok {
+		if resp.StreamID != 0 {
+			streams.Close(resp.StreamID)
+		}
+		return 0
+	}
+	return abi.PackPtrLen(handle, lenUint32(rawResp))
+}
+
+func executeHostHTTPOpen(
+	ctx context.Context,
+	mod api.Module,
+	streams *httpStreamStore,
+	handlers HostHandlers,
+	reqPtr, reqLen uint32,
+) abi.HTTPOpenResponse {
+	rawReq, ok := mod.Memory().Read(reqPtr, reqLen)
+	if !ok {
+		return abi.HTTPOpenResponse{Error: "invalid guest memory pointer for http_open"}
+	}
+	var req abi.HTTPRequest
+	if err := json.Unmarshal(rawReq, &req); err != nil {
+		return abi.HTTPOpenResponse{Error: fmt.Sprintf("invalid http_open JSON: %v", err)}
+	}
+	if handlers.HTTPOpen == nil {
+		return abi.HTTPOpenResponse{Error: "http_open denied by policy: no HTTP capability enabled"}
+	}
+	if !streams.HasCapacity() {
+		return abi.HTTPOpenResponse{Error: fmt.Sprintf("max open HTTP streams exceeded (%d)", maxOpenHTTPStreams)}
+	}
+	st, resp := handlers.HTTPOpen(ctx, req)
+	if resp.Error != "" || st == nil {
+		if st != nil {
+			st.Close()
+		}
+		if resp.Error == "" {
+			resp.Error = "http_open returned nil stream"
+		}
+		return resp
+	}
+	id, ok := streams.Put(st)
+	if !ok {
+		st.Close()
+		return abi.HTTPOpenResponse{Error: fmt.Sprintf("max open HTTP streams exceeded (%d)", maxOpenHTTPStreams)}
+	}
+	resp.StreamID = id
+	return resp
+}
+
+func writeHostReadError(mod api.Module, handlers HostHandlers, status uint32, dstPtr, dstLen uint32, errMsg string) uint64 {
+	if handlers.Scrub != nil {
+		errMsg = handlers.Scrub(errMsg)
+	}
+	errBytes := truncateUTF8(errMsg, int(min(dstLen, maxHTTPReadScratchBytes)))
+	if len(errBytes) > 0 && dstPtr != 0 {
+		if !mod.Memory().Write(dstPtr, errBytes) {
+			return abi.PackPtrLen(status, 0)
+		}
+	}
+	return abi.PackPtrLen(status, lenUint32(errBytes))
+}
+
+func handleHostHTTPRead(
+	ctx context.Context,
+	mod api.Module,
+	streams *httpStreamStore,
+	handlers HostHandlers,
+	streamID, dstPtr, dstLen, timeoutMS uint32,
+) uint64 {
+	if dstPtr == 0 || dstLen == 0 {
+		return writeHostReadError(mod, handlers, abi.HTTPReadError, dstPtr, dstLen, "invalid guest destination buffer")
+	}
+	st, ok := streams.Get(streamID)
+	if !ok {
+		return writeHostReadError(mod, handlers, abi.HTTPReadError, dstPtr, dstLen, "invalid or closed http stream handle")
+	}
+
+	readLen := min(dstLen, maxHTTPReadScratchBytes)
+	scratch := make([]byte, readLen)
+	n, status, errMsg := st.Read(ctx, scratch, time.Duration(timeoutMS)*time.Millisecond)
+
+	switch status {
+	case abi.HTTPReadOK:
+		if !mod.Memory().Write(dstPtr, scratch[:n]) {
+			streams.Close(streamID)
+			return abi.PackPtrLen(abi.HTTPReadError, 0)
+		}
+		return abi.PackPtrLen(abi.HTTPReadOK, lenUint32(scratch[:n]))
+	case abi.HTTPReadEOF:
+		streams.Close(streamID)
+		if n > 0 && !mod.Memory().Write(dstPtr, scratch[:n]) {
+			return abi.PackPtrLen(abi.HTTPReadError, 0)
+		}
+		return abi.PackPtrLen(abi.HTTPReadEOF, lenUint32(scratch[:n]))
+	case abi.HTTPReadTimeout:
+		return abi.PackPtrLen(abi.HTTPReadTimeout, 0)
+	default:
+		streams.Close(streamID)
+		return writeHostReadError(mod, handlers, status, dstPtr, dstLen, errMsg)
+	}
 }
 
 func handleHostConfigGet(
@@ -382,6 +533,7 @@ func (m *Module) ensureInstanceLocked(ctx context.Context) error {
 }
 
 func (m *Module) taintLocked(ctx context.Context) {
+	m.streams.CloseAll()
 	m.bufs.Clear()
 	if m.inst != nil {
 		_ = m.inst.Close(ctx)
@@ -393,6 +545,7 @@ func (m *Module) callJSONExportLocked(ctx context.Context, exportName string, pa
 	if err := m.ensureInstanceLocked(ctx); err != nil {
 		return nil, err
 	}
+	defer m.streams.CloseAll()
 
 	fn := m.inst.ExportedFunction(exportName)
 	if fn == nil {
@@ -585,6 +738,7 @@ func (m *Module) Close(ctx context.Context) error {
 		return nil
 	}
 	m.closed = true
+	m.streams.CloseAll()
 	m.bufs.Clear()
 	m.inst = nil
 	return m.rt.Close(ctx)

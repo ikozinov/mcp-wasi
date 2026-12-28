@@ -337,7 +337,7 @@ func TestEvilModuleTaintRecoveryPreservesHostCapabilitiesAndDLPScrubsArtifacts(t
 	}
 	defer func() { _ = mod.Close(ctx) }()
 
-	wantCaps := abi.HostCapabilities{ArtifactSink: true, MaxInlineBytes: 4096}
+	wantCaps := abi.HostCapabilities{ArtifactSink: true, MaxInlineBytes: 4096, HTTPStreaming: true}
 	if _, initErr := mod.Init(ctx, abi.InitRequest{
 		GrantedScopes:    []string{"read"},
 		HostCapabilities: &wantCaps,

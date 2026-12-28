@@ -3,7 +3,7 @@ type: Index
 title: "mcp-wasi Knowledge Graph Index"
 status: active
 created_at: 2026-12-14
-updated_at: 2026-12-20
+updated_at: 2026-12-24
 tags: [index, okf, mcp-wasi]
 ---
 
@@ -32,6 +32,7 @@ tags: [index, okf, mcp-wasi]
 - [ADR-011: Отложенный каталог инструментов и лексический поиск (`search_tools` + `call_tool`, Zero-Embedding BM25 и Prompt-Cache Stability)](./_topics/adr-011-tool-discovery-and-search.md)
 - [ADR-012: Сохранение результатов MCP-тулов в файлы и артефакты (Zero-FS Hybrid Spill, MCP Resource Fallback и Dual-Mode совместимость)](./_topics/adr-012-artifact-spill-and-file-offload.md)
 - [ADR-013: Декларативный HITL-гейт в `policy.yaml` (`tools.approval_scopes` / `tools.approval_tools`)](./_topics/adr-013-declarative-policy-hitl-gate.md)
+- [ADR-014: Потоковое чтение HTTP-ответов в Tool ABI v1 (`http_open` / `http_read` / `http_close`)](./_topics/adr-014-streaming-http-response-abi.md)
 - [Анализ эталонных серверов `mcp-servers-go` и план портирования `confl-mcp` / `jira-mcp`](./_topics/reference-mcp-servers-analysis.md)
 
 ## Спецификации и задачи (`_requirements/`)
@@ -95,3 +96,7 @@ tags: [index, okf, mcp-wasi]
 - **[REQ-015](./_requirements/docs/REQ-015.md)** `[P1]` — Декларативный HITL-гейт в `policy.yaml` (`tools.approval_scopes` и `tools.approval_tools` поверх Async HITL `ApprovalHandler`)
   - [TASK-047](./_requirements/docs/TASK-047.md) `[P1]` — `pkg/policy`: схема `approval_scopes` / `approval_tools`, наследование, `Clone`, `RequiresApproval` и юнит-тесты
   - [TASK-048](./_requirements/docs/TASK-048.md) `[P1]` — `internal/middleware` + `pkg/engine`: встроенный `policy_hitl_gate`, проброс для `.mcpw` и `HostModule`, security/E2E тесты и документация
+- **[REQ-016](./_requirements/docs/REQ-016.md)** `[P1]` — Потоковое чтение HTTP-ответов в Tool ABI v1 (`http_open` / `http_read` / `http_close`, мягкий `read_timeout` и автоматический стриминг в `wasmhttp`)
+  - [TASK-049](./_requirements/docs/TASK-049.md) `[P1]` — `pkg/abi`, `internal/wasmlint`, `internal/httpbridge` и `internal/runtime`: ABI, валидатор, 64 KiB backpressure pump, 3 таймаута и per-call таблица потоков
+  - [TASK-050](./_requirements/docs/TASK-050.md) `[P1]` — `sdk/guest` и `sdk/guest/wasmhttp`: `OpenHTTP`/`HTTPStream`, `ErrReadTimeout`, автоматический стриминг в `wasmhttp` с fallback и тесты
+  - [TASK-051](./_requirements/docs/TASK-051.md) `[P1]` — `pkg/engine` / `internal/updater`, `evil-module`, E2E-матрица (`tests/e2e/http_streaming_test.go`), `README.md` и Quality Gate

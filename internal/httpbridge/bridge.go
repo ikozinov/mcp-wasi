@@ -77,19 +77,22 @@ func NewBridge(cfg Config) *Bridge {
 func (b *Bridge) HandleRequest(ctx context.Context, req abi.HTTPRequest) abi.HTTPResponse {
 	resp, err := b.do(ctx, req)
 	if err != nil {
-		msg := err.Error()
-		if b.scrubber != nil {
-			msg = b.scrubber.Scrub(msg)
-		}
-		return abi.HTTPResponse{Error: msg}
+		return abi.HTTPResponse{Error: b.scrubError(err.Error())}
 	}
 	return resp
 }
 
-func (b *Bridge) do(ctx context.Context, req abi.HTTPRequest) (abi.HTTPResponse, error) {
+func (b *Bridge) scrubError(msg string) string {
+	if b.scrubber != nil {
+		return b.scrubber.Scrub(msg)
+	}
+	return msg
+}
+
+func (b *Bridge) prepareRequest(ctx context.Context, req abi.HTTPRequest) (*http.Request, *url.URL, string, error) {
 	parsedURL, err := url.Parse(strings.TrimSpace(req.URL))
 	if err != nil {
-		return abi.HTTPResponse{}, fmt.Errorf("invalid URL: %w", err)
+		return nil, nil, "", fmt.Errorf("invalid URL: %w", err)
 	}
 	if err = b.validateTargetURL(parsedURL); err != nil {
 		b.logger.WarnContext(ctx, "http_request blocked by policy",
@@ -97,14 +100,14 @@ func (b *Bridge) do(ctx context.Context, req abi.HTTPRequest) (abi.HTTPResponse,
 			"host", parsedURL.Hostname(),
 			"reason", err.Error(),
 		)
-		return abi.HTTPResponse{}, err
+		return nil, nil, "", err
 	}
 
 	var bodyBytes []byte
 	if req.BodyBase64 != "" {
 		bodyBytes, err = base64.StdEncoding.DecodeString(req.BodyBase64)
 		if err != nil {
-			return abi.HTTPResponse{}, fmt.Errorf("decode request body_base64: %w", err)
+			return nil, nil, "", fmt.Errorf("decode request body_base64: %w", err)
 		}
 	}
 
@@ -115,7 +118,7 @@ func (b *Bridge) do(ctx context.Context, req abi.HTTPRequest) (abi.HTTPResponse,
 
 	httpReq, err := http.NewRequestWithContext(ctx, method, parsedURL.String(), bytes.NewReader(bodyBytes))
 	if err != nil {
-		return abi.HTTPResponse{}, fmt.Errorf("build http request: %w", err)
+		return nil, nil, "", fmt.Errorf("build http request: %w", err)
 	}
 	for k, vs := range req.Headers {
 		for _, v := range vs {
@@ -124,6 +127,14 @@ func (b *Bridge) do(ctx context.Context, req abi.HTTPRequest) (abi.HTTPResponse,
 	}
 
 	injectedHeader, err := b.applyAuthProfile(ctx, httpReq, parsedURL.Hostname(), req.AuthProfile)
+	if err != nil {
+		return nil, nil, "", err
+	}
+	return httpReq, parsedURL, injectedHeader, nil
+}
+
+func (b *Bridge) do(ctx context.Context, req abi.HTTPRequest) (abi.HTTPResponse, error) {
+	httpReq, parsedURL, injectedHeader, err := b.prepareRequest(ctx, req)
 	if err != nil {
 		return abi.HTTPResponse{}, err
 	}

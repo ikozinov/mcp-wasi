@@ -3,11 +3,25 @@ type: Log
 title: "mcp-wasi Architecture & Specification Changelog"
 status: active
 created_at: 2026-12-14
-updated_at: 2026-12-20
+updated_at: 2026-12-25
 tags: [changelog, decisions, history]
 ---
 
 # Changelog — `mcp-wasi`
+
+## 2026-12-25 (Доработка #20) — Реализация потокового чтения HTTP-ответов в Tool ABI v1 (`REQ-016`: `TASK-049`..`TASK-051`)
+
+- Выполнены и верифицированы все задачи по [REQ-016](./_requirements/docs/REQ-016.md) ([ADR-014](./_topics/adr-014-streaming-http-response-abi.md)):
+  - **TASK-049:** добавлены `ImportHTTPOpen` / `ImportHTTPRead` / `ImportHTTPClose`, статусы `HTTPReadOK`/`EOF`/`Timeout`/`LimitExceeded`/`Error`, `HostCapabilities.HTTPStreaming`, `HTTPRequest.HeadersTimeoutMS`/`TotalTimeoutMS` и `HTTPOpenResponse` (`content_length` без `omitempty`) в `pkg/abi`; обновлены `allowedHostImports` в `internal/wasmlint` (Zero I/O для `.mcpwm` сохранён); вынесены `prepareRequest`/`scrubError` и реализован `internal/httpbridge/stream.go` (`OpenStream`, `time.AfterFunc` для `headers_timeout_ms`, `total_timeout_ms`, 1-goroutine 64 KiB backpressure pump, мягкий неразрушающий `HTTPReadTimeout`, точный префикс до `max_http_response_mb` перед `HTTPReadLimitExceeded`, идемпотентный `Close`); добавлен `internal/runtime/streams.go` (`max_open_http_streams = 8`, `truncateUTF8`) и авто-закрытие в `defer` / `taintLocked` / `Close`.
+  - **TASK-050:** добавлены `//go:wasmimport` привязки и стабы в `sdk/guest`, `http_stream.go` (`OpenHTTP`, `HTTPStream`, `ErrReadTimeout` как `net.Error`, `ErrResponseLimitExceeded`, `SetReadTimeout`/`SetReadDeadline`/`ReadWithTimeout`/`Close`), `ActiveHostCapabilities`/`SupportsHTTPStreaming` в `sdk/guest/server.go`, а также автоматическое переключение `sdk/guest/wasmhttp` на `guest.OpenHTTP` с fallback на `guest.DoHTTP`, опциями `WithHeadersTimeout`/`WithReadTimeout`/`WithTotalTimeout` и корректным `http.Client.Timeout`.
+  - **TASK-051:** подключены `HTTPOpen: bridge.OpenStream` в `internal/updater/slot.go` и `HTTPStreaming: true` в `pkg/engine/engine.go`, добавлен `evil_http_stream` в `internal/testutil/testdata/evil-module/main.go`, сквозной `tests/e2e/http_streaming_test.go` (`TC-STREAM-E2E-01..04`) и секция в `README.md`. Пройдены `task build`, `task verify-all`, `lint-go`, `lint-arch`, `lint-wasm`, `vulncheck`, unit/example `-race`, `TestE2EHTTPStreaming -race` и полный `go test ./tests/e2e/...`.
+
+## 2026-12-24 (Доработка #19) — Спецификация потокового чтения HTTP-ответов в Tool ABI v1 (`ADR-014`, `REQ-016`: `TASK-049`..`TASK-051`)
+
+- По результатам дизайн-интервью (`/grill-me`) подготовлены [ADR-014](./_topics/adr-014-streaming-http-response-abi.md), спецификация [REQ-016](./_requirements/docs/REQ-016.md) и декомпозиция `TASK-049`..`TASK-051` для потокового чтения долгих, chunked и SSE HTTP-ответов (`Upstream → Host → Guest`) с сохранением уже полученных байт при подвисании или обрыве соединения:
+  - **Аддитивное расширение ABI v1 (без перехода на v2):** `mcp_abi_version()` остаётся `1`, `mcpwasi.http_request` сохранён для обратной совместимости; добавлены флаг `HostCapabilities.HTTPStreaming`, опциональные `headers_timeout_ms`/`total_timeout_ms` в `HTTPRequest`, `HTTPOpenResponse` (`content_length` без `omitempty`) и 3 новых хост-импорта (`http_open`, `http_read`, `http_close`) с прямой записью сырых байт в память гостя и упаковкой `(status << 32) | n` (`OK`, `EOF`, `TIMEOUT`, `LIMIT_EXCEEDED`, `ERROR`); для `.mcpwm` мидлварей Zero I/O инвариант не изменён.
+  - **Трёхуровневые таймауты, backpressure и per-call жизненный цикл:** `headers_timeout_ms` (`time.AfterFunc`, останавливается сразу после заголовков), `total_timeout_ms` (зажимается `callCtx`) и мягкий **неразрушающий** per-call `timeoutMS` в `http_read` (поток остаётся живым после `HTTPReadTimeout`); 1 reader-горутина с единым 64 KiB буфером на поток, жёсткий лимит `max_open_http_streams = 8`, переиспользование `max_http_response_mb` с точной доставкой префикса до `HTTPReadLimitExceeded`, UTF-8-безопасный скраббинг ошибок и `defer` auto-close при выходе из вызова / taint.
+  - **Гостевой SDK (`sdk/guest` + `wasmhttp`):** `guest.OpenHTTP` / `HTTPStream` (`Read`, `ReadWithTimeout`, `SetReadDeadline`, `Close`), `ErrReadTimeout` (`net.Error`), `SupportsHTTPStreaming()` и автоматическое переключение `wasmhttp.Transport.RoundTrip` на потоковое чтение с fallback на `http_request` при `HTTPStreaming == false` (плюс опции `WithHeadersTimeout` / `WithReadTimeout` / `WithTotalTimeout` и аккуратная работа с `http.Client.Timeout`).
 
 ## 2026-12-20 (Доработка #18) — Спецификация декларативного HITL-гейта в `policy.yaml` (`ADR-013`, `REQ-015`: `TASK-047`..`TASK-048`)
 

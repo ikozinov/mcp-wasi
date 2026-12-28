@@ -23,9 +23,21 @@ const (
 // Host import function names exposed under HostModuleName.
 const (
 	ImportHTTPRequest = "http_request"
+	ImportHTTPOpen    = "http_open"
+	ImportHTTPRead    = "http_read"
+	ImportHTTPClose   = "http_close"
 	ImportConfigGet   = "config_get"
 	ImportReadHostBuf = "read_host_buf"
 	ImportLog         = "log"
+)
+
+// Status codes returned in the high 32 bits of mcpwasi.http_read.
+const (
+	HTTPReadOK            uint32 = 0
+	HTTPReadEOF           uint32 = 1
+	HTTPReadTimeout       uint32 = 2
+	HTTPReadLimitExceeded uint32 = 3
+	HTTPReadError         uint32 = 4
 )
 
 // Guest log levels passed to mcpwasi.log.
@@ -94,6 +106,7 @@ const (
 type HostCapabilities struct {
 	ArtifactSink   bool `json:"artifact_sink,omitempty"`
 	MaxInlineBytes int  `json:"max_inline_bytes,omitempty"`
+	HTTPStreaming  bool `json:"http_streaming,omitempty"`
 }
 
 // Artifact represents a file-ready payload emitted by a guest tool alongside (or instead of)
@@ -174,14 +187,25 @@ type ReadResourceResponse struct {
 	Error    string            `json:"error,omitempty"`
 }
 
-// HTTPRequest is sent from guest to host via mcpwasi.http_request.
+// HTTPRequest is sent from guest to host via mcpwasi.http_request or mcpwasi.http_open.
 type HTTPRequest struct {
-	Method      string              `json:"method"`
-	URL         string              `json:"url"`
-	Headers     map[string][]string `json:"headers,omitempty"`
-	BodyBase64  string              `json:"body_base64,omitempty"`
-	AuthProfile string              `json:"auth_profile,omitempty"`
-	TimeoutMS   int64               `json:"timeout_ms,omitempty"`
+	Method           string              `json:"method"`
+	URL              string              `json:"url"`
+	Headers          map[string][]string `json:"headers,omitempty"`
+	BodyBase64       string              `json:"body_base64,omitempty"`
+	AuthProfile      string              `json:"auth_profile,omitempty"`
+	TimeoutMS        int64               `json:"timeout_ms,omitempty"`
+	HeadersTimeoutMS int64               `json:"headers_timeout_ms,omitempty"`
+	TotalTimeoutMS   int64               `json:"total_timeout_ms,omitempty"`
+}
+
+// HTTPOpenResponse is returned from host to guest via Host Buffer Handle by mcpwasi.http_open.
+type HTTPOpenResponse struct {
+	StreamID      uint32              `json:"stream_id,omitempty"`
+	StatusCode    int                 `json:"status_code,omitempty"`
+	Headers       map[string][]string `json:"headers,omitempty"`
+	ContentLength int64               `json:"content_length"`
+	Error         string              `json:"error,omitempty"`
 }
 
 // HTTPResponse is returned from host to guest via Host Buffer Handle.

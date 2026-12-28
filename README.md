@@ -431,3 +431,12 @@ modules:
 ```
 
 When `ArtifactSink` is active, `snowflake-mcp` streams full untruncated rows as `.jsonl` (directly readable via `jsonl.forEach(...)` in `quickjs-mcpw`), `confl-mcp` / `jira-mcp` emit native binary PDF/PNG `Artifact`s without base64 bloat, `gitlab-mcp` offloads raw text/binary files and `.diff`s, and ordinary modules (`hello`, `slack-publisher-mcp`) are auto-spilled transparently by size/policy after DLP scrubbing and `post_call` middleware checks. Non-mandatory (`MustPersist == false`) quota overflows degrade gracefully to a truncated preview with `[spill_warning: ...]`, and `Engine.CleanupSession(sessionID)` removes only that session's `.artifacts/<session>` directory.
+
+### Streaming HTTP Responses (Tool ABI v1)
+
+Tool modules can read long-lived, chunked, and SSE HTTP responses incrementally via three additive Tool ABI v1 host imports (`mcpwasi.http_open`, `mcpwasi.http_read`, `mcpwasi.http_close`), preserving already-received bytes on mid-stream stalls or connection drops (`ADR-014` / `REQ-016`):
+
+- **Three independent timeouts:** `headers_timeout_ms` (TTFB, stopped immediately once headers arrive), `total_timeout_ms` (clamped by `call_timeout`), and a **soft, non-destructive** per-call `read_timeout` (`ErrReadTimeout` implements `net.Error` and leaves the stream open so the guest can keep waiting or close and return a partial result).
+- **Bounded resources & security parity:** each open stream uses a single 64 KiB backpressure pump goroutine (`max_open_http_streams = 8` per module instance), enforces `max_http_response_mb` on decompressed bytes (delivering the exact prefix before `ErrResponseLimitExceeded`), strips auth headers on cross-host redirects, DLP-scrubs stream errors, and auto-closes all open streams on tool exit or taint recovery. Middleware `.mcpwm` modules remain strictly Zero I/O (`mcpwasi.log` only).
+- **Automatic `sdk/guest/wasmhttp` streaming:** `wasmhttp.NewClient` automatically uses `guest.OpenHTTP` when the host advertises `HostCapabilities.HTTPStreaming: true` (falling back to buffered `http_request` otherwise), with explicit `WithHeadersTimeout`, `WithReadTimeout`, and `WithTotalTimeout` options.
+- **Host compatibility note:** existing `.mcpw` bundles continue to run unchanged on the updated host via `http_request`. Modules *rebuilt* against the updated `sdk/guest/wasmhttp` import `http_open`/`http_read`/`http_close` and require an updated host.

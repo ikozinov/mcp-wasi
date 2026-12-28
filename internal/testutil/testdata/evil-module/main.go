@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -318,7 +319,213 @@ func init() {
 		return guest.TextResultWithArtifacts("preview:"+name, art)
 	})
 
+	s.AddTool(guest.ToolSpec{
+		Name:        "evil_http_stream",
+		Description: "Streams an HTTP response via guest.OpenHTTP or wasmhttp.NewClient",
+		Scopes:      []string{"http:read"},
+		InputSchema: guest.ObjectSchema(map[string]guest.PropertySchema{
+			"url":                     guest.StringProp("Target URL", true),
+			"auth_profile":            guest.StringProp("Auth profile name"),
+			"headers_timeout_ms":      guest.IntProp("Headers timeout in ms"),
+			"read_timeout_ms":         guest.IntProp("Per-read soft idle timeout in ms"),
+			"total_timeout_ms":        guest.IntProp("Total stream lifetime timeout in ms"),
+			"max_chunks":              guest.IntProp("Stop early after N chunks (0 = until EOF)"),
+			"chunk_size":              guest.IntProp("Read buffer size in bytes (default 4096)"),
+			"retry_on_timeout":        guest.IntProp("Max ErrReadTimeout retries before returning partial data"),
+			"return_partial_on_error": guest.BoolProp("Return partial data instead of IsError on mid-stream error"),
+			"leak_stream":             guest.BoolProp("Intentionally skip Close to verify host defer cleanup"),
+			"open_count":              guest.IntProp("Open N concurrent streams (tests max_open_http_streams)"),
+			"use_wasmhttp":            guest.BoolProp("Read via wasmhttp.NewClient instead of guest.OpenHTTP"),
+		}),
+	}, handleEvilHTTPStream)
+
 	guest.SetDefault(s)
+}
+
+type streamSummary struct {
+	StatusCode        int    `json:"status_code"`
+	ContentLength     int64  `json:"content_length"`
+	Data              string `json:"data"`
+	Chunks            int    `json:"chunks"`
+	Timeouts          int    `json:"timeouts"`
+	EOF               bool   `json:"eof"`
+	LimitExceeded     bool   `json:"limit_exceeded"`
+	Error             string `json:"error,omitempty"`
+	Opened            int    `json:"opened,omitempty"`
+	SupportsStreaming bool   `json:"supports_streaming"`
+}
+
+func marshalStreamSummary(sum streamSummary, asErr bool) guest.CallToolResponse {
+	raw, err := json.Marshal(sum)
+	if err != nil {
+		return guest.ErrorResult(err.Error())
+	}
+	if asErr {
+		res := guest.TextResult(string(raw))
+		res.IsError = true
+		res.Error = sum.Error
+		return res
+	}
+	return guest.TextResult(string(raw))
+}
+
+func handleEvilHTTPStream(req guest.CallRequest) guest.CallToolResponse {
+	targetURL, err := req.RequireString("url")
+	if err != nil {
+		return guest.ErrorResult(err.Error())
+	}
+	if openCount := req.Int("open_count", 0); openCount > 0 {
+		return handleEvilOpenMany(req, targetURL, openCount)
+	}
+	if req.Bool("use_wasmhttp", false) {
+		return handleEvilStreamWasmHTTP(req, targetURL)
+	}
+	return handleEvilStreamDirect(req, targetURL)
+}
+
+func handleEvilOpenMany(req guest.CallRequest, targetURL string, openCount int) guest.CallToolResponse {
+	authProfile, _ := req.String("auth_profile")
+	sum := streamSummary{SupportsStreaming: req.SupportsHTTPStreaming()}
+	var streams []*guest.HTTPStream
+	defer func() {
+		for _, st := range streams {
+			_ = st.Close()
+		}
+	}()
+	for range openCount {
+		st, err := guest.OpenHTTP(guest.HTTPRequest{
+			Method:           http.MethodGet,
+			URL:              targetURL,
+			AuthProfile:      authProfile,
+			HeadersTimeoutMS: int64(req.Int("headers_timeout_ms", 2000)),
+			TotalTimeoutMS:   int64(req.Int("total_timeout_ms", 5000)),
+		})
+		if err != nil {
+			sum.Error = err.Error()
+			return marshalStreamSummary(sum, false)
+		}
+		streams = append(streams, st)
+		sum.Opened++
+		sum.StatusCode = st.StatusCode
+	}
+	return marshalStreamSummary(sum, false)
+}
+
+func handleEvilStreamWasmHTTP(req guest.CallRequest, targetURL string) guest.CallToolResponse {
+	authProfile, _ := req.String("auth_profile")
+	hdrMS := req.Int("headers_timeout_ms", 2000)
+	readMS := req.Int("read_timeout_ms", 0)
+	totalMS := req.Int("total_timeout_ms", 5000)
+
+	client := wasmhttp.NewClient(
+		wasmhttp.WithAuthProfile(authProfile),
+		wasmhttp.WithHeadersTimeout(time.Duration(hdrMS)*time.Millisecond),
+		wasmhttp.WithReadTimeout(time.Duration(readMS)*time.Millisecond),
+		wasmhttp.WithTotalTimeout(time.Duration(totalMS)*time.Millisecond),
+	)
+	httpReq, err := http.NewRequest(http.MethodGet, targetURL, nil)
+	if err != nil {
+		return guest.ErrorResult(err.Error())
+	}
+	resp, err := client.Do(httpReq)
+	if err != nil {
+		return guest.ErrorResult(err.Error())
+	}
+	if !req.Bool("leak_stream", false) {
+		defer resp.Body.Close()
+	}
+	sum := readStreamLoop(req, resp.Body, resp.StatusCode, resp.ContentLength, readMS)
+	return marshalStreamSummary(sum, sum.Error != "" && !req.Bool("return_partial_on_error", false))
+}
+
+func handleEvilStreamDirect(req guest.CallRequest, targetURL string) guest.CallToolResponse {
+	authProfile, _ := req.String("auth_profile")
+	readMS := req.Int("read_timeout_ms", 0)
+	st, err := guest.OpenHTTP(guest.HTTPRequest{
+		Method:           http.MethodGet,
+		URL:              targetURL,
+		AuthProfile:      authProfile,
+		HeadersTimeoutMS: int64(req.Int("headers_timeout_ms", 2000)),
+		TotalTimeoutMS:   int64(req.Int("total_timeout_ms", 5000)),
+	})
+	if err != nil {
+		return guest.ErrorResult(err.Error())
+	}
+	if !req.Bool("leak_stream", false) {
+		defer st.Close()
+	}
+	sum := readStreamLoop(req, st, st.StatusCode, st.ContentLength, readMS)
+	return marshalStreamSummary(sum, sum.Error != "" && !req.Bool("return_partial_on_error", false))
+}
+
+func readStreamLoop(
+	req guest.CallRequest,
+	r io.Reader,
+	statusCode int,
+	contentLength int64,
+	readMS int,
+) streamSummary {
+	maxChunks := req.Int("max_chunks", 0)
+	chunkSize := req.Int("chunk_size", 4096)
+	if chunkSize <= 0 {
+		chunkSize = 4096
+	}
+	maxRetries := req.Int("retry_on_timeout", 0)
+	readTimeout := time.Duration(readMS) * time.Millisecond
+
+	sum := streamSummary{
+		StatusCode:        statusCode,
+		ContentLength:     contentLength,
+		SupportsStreaming: req.SupportsHTTPStreaming(),
+	}
+	buf := make([]byte, chunkSize)
+	var out strings.Builder
+
+	type timeoutReader interface {
+		ReadWithTimeout(p []byte, d time.Duration) (int, error)
+	}
+	tr, hasTimeout := r.(timeoutReader)
+
+	for {
+		var (
+			n   int
+			err error
+		)
+		if hasTimeout && readTimeout > 0 {
+			n, err = tr.ReadWithTimeout(buf, readTimeout)
+		} else {
+			n, err = r.Read(buf)
+		}
+		if n > 0 {
+			out.Write(buf[:n])
+			sum.Chunks++
+		}
+		if maxChunks > 0 && sum.Chunks >= maxChunks {
+			break
+		}
+		if err == nil {
+			continue
+		}
+		if errors.Is(err, io.EOF) {
+			sum.EOF = true
+			break
+		}
+		if errors.Is(err, guest.ErrReadTimeout) {
+			sum.Timeouts++
+			if sum.Timeouts <= maxRetries {
+				continue
+			}
+			sum.Error = err.Error()
+			break
+		}
+		if errors.Is(err, guest.ErrResponseLimitExceeded) {
+			sum.LimitExceeded = true
+		}
+		sum.Error = err.Error()
+		break
+	}
+	sum.Data = out.String()
+	return sum
 }
 
 func main() {}

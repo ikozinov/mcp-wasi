@@ -578,9 +578,10 @@ func (s *ModuleSlot) buildRuntimeConfig(
 		CallTimeout: modPol.EffectiveLimits.CallTimeout,
 		Mounts:      mounts,
 		Handlers: runtime.HostHandlers{
-			HTTP:   bridge.HandleRequest,
-			Config: configFn,
-			Scrub:  scrubber.Scrub,
+			HTTP:     bridge.HandleRequest,
+			HTTPOpen: bridge.OpenStream,
+			Config:   configFn,
+			Scrub:    scrubber.Scrub,
 		},
 		CompilationCache: s.cfg.CompilationCache,
 		Logger:           s.logger,

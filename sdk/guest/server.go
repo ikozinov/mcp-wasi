@@ -41,6 +41,7 @@ type (
 	ResourceContent      = abi.ResourceContent
 	HTTPRequest          = abi.HTTPRequest
 	HTTPResponse         = abi.HTTPResponse
+	HTTPOpenResponse     = abi.HTTPOpenResponse
 	AppliedMiddleware    = abi.AppliedMiddleware
 	HostCapabilities     = abi.HostCapabilities
 	Artifact             = abi.Artifact
@@ -74,6 +75,12 @@ func (r *CallRequest) SupportsArtifactSink() bool {
 // MaxInlineBytes returns the host's configured inline byte threshold (0 if unspecified).
 func (r *CallRequest) MaxInlineBytes() int {
 	return r.HostCapabilities.MaxInlineBytes
+}
+
+// SupportsHTTPStreaming reports whether the host supports streaming HTTP responses via
+// mcpwasi.http_open / http_read / http_close.
+func (r *CallRequest) SupportsHTTPStreaming() bool {
+	return r.HostCapabilities.HTTPStreaming
 }
 
 // HasScope reports whether scope was granted by the host for this tool call.
@@ -430,6 +437,7 @@ type Server struct {
 	mu                sync.RWMutex
 	grantedScopes     []string
 	hostCaps          abi.HostCapabilities
+	activeCaps        *abi.HostCapabilities
 }
 
 // NewServer creates a new guest Server instance.
@@ -506,6 +514,26 @@ func (s *Server) HostCapabilities() abi.HostCapabilities {
 	return s.hostCaps
 }
 
+// ActiveHostCapabilities returns the host capabilities active for the current CallTool
+// invocation, falling back to those advertised at mcp_init outside a call.
+func (s *Server) ActiveHostCapabilities() abi.HostCapabilities {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	if s.activeCaps != nil {
+		return *s.activeCaps
+	}
+	return s.hostCaps
+}
+
+// SupportsHTTPStreaming reports whether the active host invocation advertises HTTP streaming.
+func SupportsHTTPStreaming() bool {
+	s, err := GetDefault()
+	if err != nil {
+		return false
+	}
+	return s.ActiveHostCapabilities().HTTPStreaming
+}
+
 // Init stores granted scopes, host capabilities, and executes the registered OnInit callback.
 func (s *Server) Init(req abi.InitRequest) abi.InitResponse {
 	s.mu.Lock()
@@ -539,6 +567,16 @@ func (s *Server) CallTool(req abi.CallToolRequest) abi.CallToolResponse {
 	if req.HostCapabilities != nil {
 		caps = *req.HostCapabilities
 	}
+	s.mu.Lock()
+	prevCaps := s.activeCaps
+	capsCopy := caps
+	s.activeCaps = &capsCopy
+	s.mu.Unlock()
+	defer func() {
+		s.mu.Lock()
+		s.activeCaps = prevCaps
+		s.mu.Unlock()
+	}()
 	return s.tools[idx].handler(CallRequest{
 		Name:               req.Name,
 		Raw:                req.Arguments,

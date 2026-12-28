@@ -277,8 +277,11 @@ modules:
 	t.Run("jira-mcp ro hides create_issue and rw exposes it with IdempotentHint=false", func(t *testing.T) {
 		roTools, cRO := listTools(t, "jira_ro")
 		cRO.Close()
-		if len(roTools) != 6 {
-			t.Fatalf("jira_ro tool count = %d, want 6", len(roTools))
+		if len(roTools) != 7 {
+			t.Fatalf("jira_ro tool count = %d, want 7", len(roTools))
+		}
+		if _, ok := roTools["get_comments"]; !ok {
+			t.Fatal("expected get_comments in ro")
 		}
 		if _, ok := roTools["create_issue"]; ok {
 			t.Fatal("create_issue must be hidden in ro")
@@ -286,8 +289,8 @@ modules:
 
 		rwTools, cRW := listTools(t, "jira_rw")
 		defer cRW.Close()
-		if len(rwTools) != 7 {
-			t.Fatalf("jira_rw tool count = %d, want 7", len(rwTools))
+		if len(rwTools) != 8 {
+			t.Fatalf("jira_rw tool count = %d, want 8", len(rwTools))
 		}
 		createTool, ok := rwTools["create_issue"]
 		if !ok {

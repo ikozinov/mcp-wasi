@@ -179,10 +179,12 @@ func startFakeAtlassian(t *testing.T) *fakeAtlassianServers {
 		w.Header().Set("Content-Type", "application/json")
 
 		switch {
-		case r.Method == http.MethodGet && r.URL.Path == "/rest/api/2/issue/PROJ-42":
-			_, _ = w.Write([]byte(`{"key":"PROJ-42","fields":{"summary":"Fix WASI sandbox","description":"Check 303 redirect","issuetype":{"name":"Task"},"project":{"key":"PROJ","name":"Project"},"status":{"name":"In Progress"},"assignee":{"displayName":"Alice"},"reporter":{"displayName":"Bob"},"attachment":[{"id":"77","filename":"diagram.png","mimeType":"image/png","size":20}]}}`))
-		case r.Method == http.MethodGet && r.URL.Path == "/rest/api/2/issue/PROJ-42/remotelink":
+		case r.Method == http.MethodGet && r.URL.Path == "/rest/api/3/issue/PROJ-42":
+			_, _ = w.Write([]byte(`{"id":"10042","key":"PROJ-42","fields":{"summary":"Fix WASI sandbox","description":"Check 303 redirect","issuetype":{"name":"Task"},"project":{"key":"PROJ","name":"Project"},"status":{"name":"In Progress"},"assignee":{"displayName":"Alice"},"reporter":{"displayName":"Bob"},"attachment":[{"id":"77","filename":"diagram.png","mimeType":"image/png","size":20}]}}`))
+		case r.Method == http.MethodGet && r.URL.Path == "/rest/api/3/issue/PROJ-42/remotelink":
 			_, _ = w.Write([]byte(`[]`))
+		case r.Method == http.MethodGet && r.URL.Path == "/rest/dev-status/latest/issue/summary":
+			_, _ = w.Write([]byte(`{"summary":{"pullrequest":{"overall":{"count":0}}}}`))
 		case r.Method == http.MethodPost && r.URL.Path == "/rest/api/3/search/jql":
 			_, _ = w.Write([]byte(`{"issues":[{"key":"PROJ-42","fields":{"summary":"Fix WASI sandbox","status":{"name":"In Progress"},"issuetype":{"name":"Task"},"project":{"key":"PROJ","name":"Project"}}}]}`))
 		case r.Method == http.MethodGet && r.URL.Path == "/rest/api/3/attachment/77":

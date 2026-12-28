@@ -9,8 +9,6 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/andygrunwald/go-jira"
-
 	"github.com/ikozinov/mcp-wasi/sdk/guest"
 )
 
@@ -53,12 +51,8 @@ func TestJiraArtifactContract_TC_EX_06_07(t *testing.T) {
 	}))
 	defer srv.Close()
 
-	client, err := jira.NewClient(srv.Client(), srv.URL)
-	if err != nil {
-		t.Fatalf("jira.NewClient: %v", err)
-	}
 	js := &JiraServer{
-		client:             client,
+		httpClient:         srv.Client(),
 		baseURL:            srv.URL,
 		attachmentMaxBytes: 32 * 1024 * 1024,
 		attachments:        newAttachmentStore(),

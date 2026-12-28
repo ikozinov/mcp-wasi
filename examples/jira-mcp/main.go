@@ -1,17 +1,18 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
-	"maps"
+	"io"
+	"net/http"
+	"net/url"
 	"sort"
 	"strconv"
 	"strings"
 	"sync"
-
-	"github.com/andygrunwald/go-jira"
 
 	"github.com/ikozinov/mcp-wasi/sdk/guest"
 	"github.com/ikozinov/mcp-wasi/sdk/guest/wasmhttp"
@@ -21,13 +22,8 @@ const (
 	defaultSearchMaxResults = 50
 	maxSearchMaxResults     = 1000
 	searchPageSize          = 100
+	bulkFetchBatchSize      = 100
 )
-
-var defaultSearchFields = []string{
-	"summary", "status", "issuetype", "project",
-	"assignee", "reporter", "priority", "labels",
-	"description", "created", "updated", "parent",
-}
 
 // Configuration holds non-secret Jira settings injected via mcp_init.
 type Configuration struct {
@@ -35,12 +31,27 @@ type Configuration struct {
 	AttachmentMaxMB int
 }
 
-// JiraServer wraps go-jira backed by wasmhttp Zero-Exposure auth.
+// JiraServer calls Jira REST API v3 backed by wasmhttp Zero-Exposure auth.
 type JiraServer struct {
-	client             *jira.Client
+	httpClient         *http.Client
 	baseURL            string
 	attachmentMaxBytes int64
 	attachments        *attachmentStore
+}
+
+type apiField struct {
+	ID          string   `json:"id"`
+	Key         string   `json:"key"`
+	Name        string   `json:"name"`
+	Custom      bool     `json:"custom"`
+	ClauseNames []string `json:"clauseNames"`
+	Schema      struct {
+		Type string `json:"type"`
+	} `json:"schema"`
+}
+
+type apiUserAccount struct {
+	AccountID string `json:"accountId"`
 }
 
 type jqlSearchRequest struct {
@@ -55,9 +66,25 @@ type jqlSearchResponse struct {
 	NextPageToken string            `json:"nextPageToken,omitempty"`
 }
 
+type bulkFetchRequest struct {
+	IssueIDsOrKeys []string `json:"issueIdsOrKeys"`
+	Fields         []string `json:"fields,omitempty"`
+}
+
+type bulkFetchResponse struct {
+	Issues []apiIssue `json:"issues"`
+}
+
 type apiIssue struct {
+	ID     string         `json:"id"`
 	Key    string         `json:"key"`
 	Fields map[string]any `json:"fields"`
+}
+
+type bulkIssueResult struct {
+	key   string
+	issue *apiIssue
+	err   error
 }
 
 // NewJiraServer creates a Jira MCP server backend.
@@ -72,10 +99,6 @@ func NewJiraServer(config *Configuration) (*JiraServer, error) {
 	}
 
 	httpClient := wasmhttp.NewClient(wasmhttp.WithAuthProfile("jira"))
-	client, err := jira.NewClient(httpClient, baseURL)
-	if err != nil {
-		return nil, fmt.Errorf("failed to create JIRA client: %w", err)
-	}
 
 	maxMB := config.AttachmentMaxMB
 	if maxMB <= 0 {
@@ -83,11 +106,58 @@ func NewJiraServer(config *Configuration) (*JiraServer, error) {
 	}
 
 	return &JiraServer{
-		client:             client,
+		httpClient:         httpClient,
 		baseURL:            baseURL,
 		attachmentMaxBytes: int64(maxMB) * 1024 * 1024,
 		attachments:        newAttachmentStore(),
 	}, nil
+}
+
+func (js *JiraServer) endpointURL(path string) string {
+	return js.baseURL + "/" + strings.TrimLeft(path, "/")
+}
+
+func (js *JiraServer) doJSON(ctx context.Context, method, path string, reqBody, out any) (int, error) {
+	var bodyReader io.Reader
+	if reqBody != nil {
+		raw, err := json.Marshal(reqBody)
+		if err != nil {
+			return 0, fmt.Errorf("failed to encode request JSON: %w", err)
+		}
+		bodyReader = bytes.NewReader(raw)
+	}
+
+	req, err := http.NewRequestWithContext(ctx, method, js.endpointURL(path), bodyReader)
+	if err != nil {
+		return 0, fmt.Errorf("failed to create request: %w", err)
+	}
+	req.Header.Set("Accept", "application/json")
+	if reqBody != nil {
+		req.Header.Set("Content-Type", "application/json")
+	}
+
+	resp, err := js.httpClient.Do(req)
+	if err != nil {
+		return 0, err
+	}
+	defer func() { _ = resp.Body.Close() }()
+
+	if resp.StatusCode < http.StatusOK || resp.StatusCode >= http.StatusMultipleChoices {
+		errData, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
+		msg := strings.TrimSpace(string(errData))
+		if msg != "" {
+			return resp.StatusCode, fmt.Errorf("jira API returned HTTP %d: %s", resp.StatusCode, msg)
+		}
+		return resp.StatusCode, fmt.Errorf("jira API returned HTTP %d", resp.StatusCode)
+	}
+
+	if out == nil {
+		return resp.StatusCode, nil
+	}
+	if err := json.NewDecoder(resp.Body).Decode(out); err != nil && !errors.Is(err, io.EOF) {
+		return resp.StatusCode, fmt.Errorf("failed to decode JSON response: %w", err)
+	}
+	return resp.StatusCode, nil
 }
 
 func (js *JiraServer) getWebLink(issueKey string) string {
@@ -108,241 +178,97 @@ func splitCSV(value string) []string {
 	return out
 }
 
-func mergeFields(extra []string) []string {
-	seen := make(map[string]struct{}, len(defaultSearchFields)+len(extra))
-	out := make([]string, 0, len(defaultSearchFields)+len(extra))
-	for _, list := range [][]string{defaultSearchFields, extra} {
-		for _, raw := range list {
-			f := strings.TrimSpace(raw)
-			if f == "" {
-				continue
-			}
-			if _, ok := seen[f]; ok {
-				continue
-			}
-			seen[f] = struct{}{}
-			out = append(out, f)
+func (js *JiraServer) getIssueByKey(ctx context.Context, issueKey string, fields []string) (*apiIssue, error) {
+	path := "rest/api/3/issue/" + url.PathEscape(issueKey)
+	if len(fields) > 0 {
+		q := url.Values{}
+		q.Set("fields", strings.Join(fields, ","))
+		path += "?" + q.Encode()
+	}
+
+	var issue apiIssue
+	if _, err := js.doJSON(ctx, http.MethodGet, path, nil, &issue); err != nil {
+		return nil, fmt.Errorf("failed to get issue: %w", err)
+	}
+	if issue.Key == "" {
+		issue.Key = issueKey
+	}
+	return &issue, nil
+}
+
+func (js *JiraServer) getIssuesSequential(ctx context.Context, keys, fields []string) []bulkIssueResult {
+	results := make([]bulkIssueResult, 0, len(keys))
+	for _, key := range keys {
+		issue, err := js.getIssueByKey(ctx, key, fields)
+		results = append(results, bulkIssueResult{key: key, issue: issue, err: err})
+	}
+	return results
+}
+
+func (js *JiraServer) getIssuesBulk(ctx context.Context, keys, fields []string) []bulkIssueResult {
+	results := make([]bulkIssueResult, 0, len(keys))
+	for start := 0; start < len(keys); start += bulkFetchBatchSize {
+		end := min(start+bulkFetchBatchSize, len(keys))
+		batch := keys[start:end]
+
+		fetched, fallback, err := js.fetchBulkBatch(ctx, batch, fields)
+		if fallback {
+			results = append(results, js.getIssuesSequential(ctx, keys[start:], fields)...)
+			return results
 		}
+		if err != nil {
+			for _, key := range batch {
+				results = append(results, bulkIssueResult{key: key, err: err})
+			}
+			continue
+		}
+		results = append(results, orderBulkBatchResults(batch, fetched)...)
+	}
+	return results
+}
+
+func (js *JiraServer) fetchBulkBatch(ctx context.Context, batch, fields []string) ([]apiIssue, bool, error) {
+	body := bulkFetchRequest{
+		IssueIDsOrKeys: batch,
+		Fields:         fields,
+	}
+
+	var bulkResp bulkFetchResponse
+	status, err := js.doJSON(ctx, http.MethodPost, "rest/api/3/issue/bulkfetch", body, &bulkResp)
+	if status == http.StatusNotFound || status == http.StatusMethodNotAllowed {
+		guest.Log(guest.LogWarn, fmt.Sprintf("bulkfetch returned HTTP %d; falling back to per-issue GET", status))
+		return nil, true, nil
+	}
+	if err != nil {
+		return nil, false, fmt.Errorf("failed to bulk fetch issues: %w", err)
+	}
+	return bulkResp.Issues, false, nil
+}
+
+func orderBulkBatchResults(batch []string, fetched []apiIssue) []bulkIssueResult {
+	byKey := make(map[string]apiIssue, len(fetched)*2)
+	for _, issue := range fetched {
+		if issue.Key != "" {
+			byKey[strings.ToUpper(issue.Key)] = issue
+		}
+		if issue.ID != "" {
+			byKey[issue.ID] = issue
+		}
+	}
+	out := make([]bulkIssueResult, 0, len(batch))
+	for _, key := range batch {
+		issue, ok := byKey[strings.ToUpper(key)]
+		if !ok {
+			issue, ok = byKey[key]
+		}
+		if !ok {
+			out = append(out, bulkIssueResult{key: key, err: errors.New("not found or inaccessible")})
+			continue
+		}
+		copied := issue
+		out = append(out, bulkIssueResult{key: key, issue: &copied})
 	}
 	return out
-}
-
-func formatFieldValue(v any) string {
-	if v == nil {
-		return ""
-	}
-	switch t := v.(type) {
-	case string:
-		return t
-	case float64:
-		return strconv.FormatFloat(t, 'f', -1, 64)
-	case bool:
-		return strconv.FormatBool(t)
-	case map[string]any:
-		return formatFieldObject(t)
-	case []any:
-		parts := make([]string, 0, len(t))
-		for _, item := range t {
-			if s := formatFieldValue(item); s != "" {
-				parts = append(parts, s)
-			}
-		}
-		return strings.Join(parts, ", ")
-	default:
-		b, err := json.Marshal(t)
-		if err != nil {
-			return fmt.Sprint(t)
-		}
-		return string(b)
-	}
-}
-
-func formatFieldObject(t map[string]any) string {
-	if name, ok := t["displayName"].(string); ok && name != "" {
-		return name
-	}
-	if name, ok := t["name"].(string); ok && name != "" {
-		if key, okKey := t["key"].(string); okKey && key != "" {
-			return fmt.Sprintf("%s (%s)", key, name)
-		}
-		return name
-	}
-	if key, ok := t["key"].(string); ok && key != "" {
-		return key
-	}
-	if value, ok := t["value"].(string); ok && value != "" {
-		return value
-	}
-	b, err := json.Marshal(t)
-	if err != nil {
-		return fmt.Sprint(t)
-	}
-	return string(b)
-}
-
-func mapString(fields map[string]any, key string) string {
-	if fields == nil {
-		return ""
-	}
-	return formatFieldValue(fields[key])
-}
-
-func nestedString(fields map[string]any, key, nested string) string {
-	if fields == nil {
-		return ""
-	}
-	raw, ok := fields[key]
-	if !ok || raw == nil {
-		return ""
-	}
-	m, ok := raw.(map[string]any)
-	if !ok {
-		return formatFieldValue(raw)
-	}
-	if v, okStr := m[nested].(string); okStr {
-		return v
-	}
-	return formatFieldValue(m[nested])
-}
-
-func (js *JiraServer) formatIssueMaps(key string, fields map[string]any, extraFieldIDs []string) string {
-	assignee := nestedString(fields, "assignee", "displayName")
-	if assignee == "" {
-		assignee = "Unassigned"
-	}
-	reporter := nestedString(fields, "reporter", "displayName")
-	if reporter == "" {
-		reporter = "Unknown"
-	}
-
-	var b strings.Builder
-	fmt.Fprintf(&b, "Issue %s:\n", key)
-	fmt.Fprintf(&b, "Web Link: %s\n", js.getWebLink(key))
-	fmt.Fprintf(&b, "Summary: %s\n", mapString(fields, "summary"))
-	fmt.Fprintf(&b, "Status: %s\n", nestedString(fields, "status", "name"))
-	fmt.Fprintf(&b, "Type: %s\n", nestedString(fields, "issuetype", "name"))
-	writeProjectLine(&b, fields)
-	fmt.Fprintf(&b, "Assignee: %s\n", assignee)
-	fmt.Fprintf(&b, "Reporter: %s\n", reporter)
-	writeOptionalIssueLines(&b, fields)
-	fmt.Fprintf(&b, "Description: %s", mapString(fields, "description"))
-	if fields != nil {
-		b.WriteString(formatAttachmentsFromIssue(fields["attachment"]))
-	}
-	writeExtraFields(&b, fields, extraFieldIDs)
-	return b.String()
-}
-
-func writeProjectLine(b *strings.Builder, fields map[string]any) {
-	project := nestedString(fields, "project", "key")
-	if project == "" {
-		return
-	}
-	if name := nestedString(fields, "project", "name"); name != "" {
-		fmt.Fprintf(b, "Project: %s (%s)\n", project, name)
-		return
-	}
-	fmt.Fprintf(b, "Project: %s\n", project)
-}
-
-func writeOptionalIssueLines(b *strings.Builder, fields map[string]any) {
-	if priority := nestedString(fields, "priority", "name"); priority != "" {
-		fmt.Fprintf(b, "Priority: %s\n", priority)
-	}
-	if labels := mapString(fields, "labels"); labels != "" {
-		fmt.Fprintf(b, "Labels: %s\n", labels)
-	}
-	if parent := nestedString(fields, "parent", "key"); parent != "" {
-		fmt.Fprintf(b, "Parent: %s\n", parent)
-	}
-	if epicKey := nestedString(fields, "epic", "key"); epicKey != "" {
-		label := nestedString(fields, "epic", "summary")
-		if label == "" {
-			label = nestedString(fields, "epic", "name")
-		}
-		if label != "" {
-			fmt.Fprintf(b, "Epic: %s — %s\n", epicKey, label)
-		} else {
-			fmt.Fprintf(b, "Epic: %s\n", epicKey)
-		}
-	}
-	if created := mapString(fields, "created"); created != "" {
-		fmt.Fprintf(b, "Created: %s\n", created)
-	}
-	if updated := mapString(fields, "updated"); updated != "" {
-		fmt.Fprintf(b, "Updated: %s\n", updated)
-	}
-}
-
-func writeExtraFields(b *strings.Builder, fields map[string]any, extraFieldIDs []string) {
-	if fields == nil {
-		return
-	}
-	known := map[string]struct{}{
-		"summary": {}, "status": {}, "issuetype": {}, "project": {},
-		"assignee": {}, "reporter": {}, "priority": {}, "labels": {},
-		"description": {}, "created": {}, "updated": {}, "parent": {}, "epic": {},
-		"attachment": {},
-	}
-	for _, id := range extraFieldIDs {
-		if _, skip := known[id]; skip {
-			continue
-		}
-		val, ok := fields[id]
-		if !ok || val == nil {
-			continue
-		}
-		if formatted := formatFieldValue(val); formatted != "" {
-			fmt.Fprintf(b, "\n%s: %s", id, formatted)
-		}
-	}
-}
-
-func (js *JiraServer) formatIssue(issue *jira.Issue, extraFieldIDs []string) string {
-	if issue == nil {
-		return "Issue: <nil>"
-	}
-	fields := map[string]any{}
-	if issue.Fields != nil {
-		fields["summary"] = issue.Fields.Summary
-		fields["description"] = issue.Fields.Description
-		fields["created"] = fmt.Sprintf("%v", issue.Fields.Created)
-		fields["updated"] = fmt.Sprintf("%v", issue.Fields.Updated)
-		fields["labels"] = issue.Fields.Labels
-		fields["issuetype"] = map[string]any{"name": issue.Fields.Type.Name}
-		fields["project"] = map[string]any{"key": issue.Fields.Project.Key, "name": issue.Fields.Project.Name}
-		populateOptionalStructFields(fields, issue.Fields)
-	}
-	return js.formatIssueMaps(issue.Key, fields, extraFieldIDs)
-}
-
-func populateOptionalStructFields(fields map[string]any, f *jira.IssueFields) {
-	if f.Status != nil {
-		fields["status"] = map[string]any{"name": f.Status.Name}
-	}
-	if f.Assignee != nil {
-		fields["assignee"] = map[string]any{"displayName": f.Assignee.DisplayName}
-	}
-	if f.Reporter != nil {
-		fields["reporter"] = map[string]any{"displayName": f.Reporter.DisplayName}
-	}
-	if f.Priority != nil {
-		fields["priority"] = map[string]any{"name": f.Priority.Name}
-	}
-	if f.Parent != nil {
-		fields["parent"] = map[string]any{"key": f.Parent.Key}
-	}
-	if f.Epic != nil {
-		fields["epic"] = map[string]any{
-			"key":     f.Epic.Key,
-			"name":    f.Epic.Name,
-			"summary": f.Epic.Summary,
-		}
-	}
-	if len(f.Attachments) > 0 {
-		fields["attachment"] = f.Attachments
-	}
-	maps.Copy(fields, f.Unknowns)
 }
 
 func (js *JiraServer) searchJQL(ctx context.Context, jql string, limit int, fields []string) ([]apiIssue, bool, error) {
@@ -350,45 +276,59 @@ func (js *JiraServer) searchJQL(ctx context.Context, jql string, limit int, fiel
 	var nextToken string
 
 	for len(all) < limit {
-		pageSize := min(limit-len(all), searchPageSize)
-		body := jqlSearchRequest{
-			JQL:           jql,
-			MaxResults:    pageSize,
-			Fields:        fields,
-			NextPageToken: nextToken,
-		}
-		req, err := js.client.NewRequestWithContext(ctx, "POST", "rest/api/3/search/jql", body)
+		page, err := js.searchJQLPage(ctx, jql, min(limit-len(all), searchPageSize), fields, nextToken)
 		if err != nil {
-			return nil, false, fmt.Errorf("failed to create search request: %w", err)
+			return nil, false, err
 		}
-
-		var respBody jqlSearchResponse
-		if _, err = js.client.Do(req, &respBody); err != nil {
-			return nil, false, fmt.Errorf("failed to search issues: %w", err)
-		}
-		if len(respBody.Issues) == 0 {
+		if len(page.Issues) == 0 {
 			return all, false, nil
 		}
 
-		for i, raw := range respBody.Issues {
+		for i, raw := range page.Issues {
 			var issue apiIssue
 			if err = json.Unmarshal(raw, &issue); err != nil {
 				return nil, false, fmt.Errorf("failed to decode issue: %w", err)
 			}
 			all = append(all, issue)
 			if len(all) >= limit {
-				hasMore := i+1 < len(respBody.Issues) || respBody.NextPageToken != ""
-				return all, hasMore, nil
+				return all, i+1 < len(page.Issues) || page.NextPageToken != "", nil
 			}
 		}
 
-		if respBody.NextPageToken == "" {
+		if page.NextPageToken == "" {
 			return all, false, nil
 		}
-		nextToken = respBody.NextPageToken
+		nextToken = page.NextPageToken
 	}
 
 	return all, nextToken != "", nil
+}
+
+func (js *JiraServer) searchJQLPage(ctx context.Context, jql string, pageSize int, fields []string, nextToken string) (*jqlSearchResponse, error) {
+	body := jqlSearchRequest{
+		JQL:           jql,
+		MaxResults:    pageSize,
+		Fields:        fields,
+		NextPageToken: nextToken,
+	}
+
+	var respBody jqlSearchResponse
+	if _, err := js.doJSON(ctx, http.MethodPost, "rest/api/3/search/jql", body, &respBody); err != nil {
+		return nil, fmt.Errorf("failed to search issues: %w", err)
+	}
+	return &respBody, nil
+}
+
+func (js *JiraServer) findUserAccountID(ctx context.Context, query string) (string, error) {
+	path := "rest/api/3/user/search?query=" + url.QueryEscape(query)
+	var users []apiUserAccount
+	if _, err := js.doJSON(ctx, http.MethodGet, path, nil, &users); err != nil {
+		return "", fmt.Errorf("failed to find user: %w", err)
+	}
+	if len(users) == 0 || users[0].AccountID == "" {
+		return "", errors.New("user not found")
+	}
+	return users[0].AccountID, nil
 }
 
 func (js *JiraServer) createIssue(req guest.CallRequest) guest.CallToolResponse {
@@ -405,28 +345,36 @@ func (js *JiraServer) createIssue(req guest.CallRequest) guest.CallToolResponse 
 		return guest.ErrorResult("issueType must be a string")
 	}
 
-	i := jira.Issue{
-		Fields: &jira.IssueFields{
-			Project: jira.Project{Key: projectKey},
-			Summary: summary,
-			Type:    jira.IssueType{Name: issueType},
-		},
+	ctx := context.Background()
+	fields := map[string]any{
+		"project":   map[string]string{"key": projectKey},
+		"summary":   summary,
+		"issuetype": map[string]string{"name": issueType},
 	}
-	if description, ok := req.String("description"); ok {
-		i.Fields.Description = description
+	if description, ok := req.String("description"); ok && strings.TrimSpace(description) != "" {
+		fields["description"] = textToADF(description)
 	}
-	if assignee, ok := req.String("assignee"); ok {
-		i.Fields.Assignee = &jira.User{EmailAddress: assignee}
+	if assignee, ok := req.String("assignee"); ok && strings.TrimSpace(assignee) != "" {
+		assignee = strings.TrimSpace(assignee)
+		accountID := assignee
+		if strings.Contains(assignee, "@") {
+			resolved, lookupErr := js.findUserAccountID(ctx, assignee)
+			if lookupErr != nil {
+				return guest.Errorf("failed to resolve assignee %s: %v", assignee, lookupErr)
+			}
+			accountID = resolved
+		}
+		fields["assignee"] = map[string]string{"accountId": accountID}
 	}
 
-	issue, resp, err := js.client.Issue.CreateWithContext(context.Background(), &i)
-	if resp != nil && resp.Body != nil {
-		_ = resp.Body.Close()
+	var created struct {
+		Key string `json:"key"`
 	}
-	if err != nil {
+	payload := map[string]any{"fields": fields}
+	if _, err = js.doJSON(ctx, http.MethodPost, "rest/api/3/issue", payload, &created); err != nil {
 		return guest.Errorf("failed to create issue: %v", err)
 	}
-	return guest.TextResult("Created issue: " + issue.Key)
+	return guest.TextResult("Created issue: " + created.Key)
 }
 
 func (js *JiraServer) getUser(req guest.CallRequest) guest.CallToolResponse {
@@ -435,17 +383,11 @@ func (js *JiraServer) getUser(req guest.CallRequest) guest.CallToolResponse {
 		return guest.ErrorResult("email must be a string")
 	}
 
-	users, resp, err := js.client.User.FindWithContext(context.Background(), email)
-	if resp != nil && resp.Body != nil {
-		_ = resp.Body.Close()
-	}
+	accountID, err := js.findUserAccountID(context.Background(), email)
 	if err != nil {
-		return guest.Errorf("failed to find user: %v", err)
+		return guest.ErrorResult(err.Error())
 	}
-	if len(users) == 0 {
-		return guest.ErrorResult("user not found")
-	}
-	return guest.TextResult("User account ID: " + users[0].AccountID)
+	return guest.TextResult("User account ID: " + accountID)
 }
 
 func (js *JiraServer) getIssue(req guest.CallRequest) guest.CallToolResponse {
@@ -453,38 +395,29 @@ func (js *JiraServer) getIssue(req guest.CallRequest) guest.CallToolResponse {
 	if err != nil {
 		return guest.ErrorResult("issueKey must be a string")
 	}
+	issueKey = strings.TrimSpace(issueKey)
+	fieldsArg, _ := req.String("fields")
+	fields := resolveRequestedFields(fieldsArg, defaultGetIssueFields)
+	includeDevInfo := req.Bool("includeDevInfo", true)
 	ctx := context.Background()
 
-	issue, resp, err := js.client.Issue.GetWithContext(ctx, issueKey, nil)
-	if resp != nil && resp.Body != nil {
-		_ = resp.Body.Close()
-	}
+	issue, err := js.getIssueByKey(ctx, issueKey, fields)
 	if err != nil {
-		return guest.Errorf("failed to get issue: %v", err)
+		return guest.ErrorResult(err.Error())
 	}
 
-	remoteLinks, rlResp, rlErr := js.client.Issue.GetRemoteLinksWithContext(ctx, issueKey)
-	if rlResp != nil && rlResp.Body != nil {
-		_ = rlResp.Body.Close()
-	}
-	if rlErr != nil {
-		guest.Log(guest.LogWarn, fmt.Sprintf("failed to get remote links for issue %s: %v", issueKey, rlErr))
+	var comments []apiComment
+	var totalComments int
+	if hasField(issue.Fields, "comment") {
+		comments, totalComments = js.resolveCommentPreview(ctx, issue.Key, issue.Fields["comment"])
 	}
 
-	var gitlabMRs []string
-	if remoteLinks != nil {
-		for _, link := range *remoteLinks {
-			if strings.Contains(link.Object.URL, "gitlab") && strings.Contains(strings.ToLower(link.Object.Title), "merge request") {
-				gitlabMRs = append(gitlabMRs, fmt.Sprintf("%s (%s)", link.Object.Title, link.Object.URL))
-			}
-		}
+	var linkedMRs []devPullRequest
+	if includeDevInfo {
+		linkedMRs = js.fetchIssueDevMRs(ctx, issue.ID, issue.Key)
 	}
 
-	result := js.formatIssue(issue, nil)
-	if len(gitlabMRs) > 0 {
-		result += "\nLinked GitLab MRs:\n" + strings.Join(gitlabMRs, "\n")
-	}
-	return guest.TextResult(result)
+	return guest.TextResult(js.formatIssueView(issue.Key, issue.Fields, fields, comments, totalComments, linkedMRs))
 }
 
 func (js *JiraServer) getIssues(req guest.CallRequest) guest.CallToolResponse {
@@ -492,24 +425,32 @@ func (js *JiraServer) getIssues(req guest.CallRequest) guest.CallToolResponse {
 	if err != nil {
 		return guest.ErrorResult("issueKeys must be a string")
 	}
-
 	keys := splitCSV(issueKeys)
 	if len(keys) == 0 {
 		return guest.ErrorResult("no issue keys provided")
 	}
+	fieldsArg, _ := req.String("fields")
+	fields := resolveRequestedFields(fieldsArg, defaultGetIssuesFields)
+	includeDevInfo := req.Bool("includeDevInfo", false)
 	ctx := context.Background()
 
-	results := make([]string, 0, len(keys))
-	for _, key := range keys {
-		issue, resp, getErr := js.client.Issue.GetWithContext(ctx, key, nil)
-		if resp != nil && resp.Body != nil {
-			_ = resp.Body.Close()
-		}
-		if getErr != nil {
-			results = append(results, fmt.Sprintf("Failed to get issue %s: %v", key, getErr))
+	fetched := js.getIssuesBulk(ctx, keys, fields)
+	results := make([]string, 0, len(fetched))
+	for _, item := range fetched {
+		if item.err != nil {
+			results = append(results, fmt.Sprintf("Failed to get issue %s: %v", item.key, item.err))
 			continue
 		}
-		results = append(results, js.formatIssue(issue, nil))
+		var comments []apiComment
+		var totalComments int
+		if hasField(item.issue.Fields, "comment") {
+			comments, totalComments = js.resolveCommentPreview(ctx, item.issue.Key, item.issue.Fields["comment"])
+		}
+		var linkedMRs []devPullRequest
+		if includeDevInfo {
+			linkedMRs = js.fetchIssueDevMRs(ctx, item.issue.ID, item.issue.Key)
+		}
+		results = append(results, js.formatIssueView(item.issue.Key, item.issue.Fields, fields, comments, totalComments, linkedMRs))
 	}
 	return guest.TextResult(strings.Join(results, "\n---\n"))
 }
@@ -521,12 +462,8 @@ func (js *JiraServer) searchIssues(req guest.CallRequest) guest.CallToolResponse
 	}
 
 	limit := min(max(req.Int("maxResults", defaultSearchMaxResults), 1), maxSearchMaxResults)
-
-	var extraFields []string
-	if fieldsArg, okF := req.String("fields"); okF && strings.TrimSpace(fieldsArg) != "" {
-		extraFields = splitCSV(fieldsArg)
-	}
-	fields := mergeFields(extraFields)
+	fieldsArg, _ := req.String("fields")
+	fields := resolveRequestedFields(fieldsArg, defaultSearchFields)
 
 	issues, hasMore, err := js.searchJQL(context.Background(), jql, limit, fields)
 	if err != nil {
@@ -542,7 +479,14 @@ func (js *JiraServer) searchIssues(req guest.CallRequest) guest.CallToolResponse
 
 	parts := make([]string, 0, len(issues))
 	for _, issue := range issues {
-		parts = append(parts, js.formatIssueMaps(issue.Key, issue.Fields, extraFields))
+		var comments []apiComment
+		var totalComments int
+		if hasField(issue.Fields, "comment") {
+			var embedded []apiComment
+			embedded, totalComments = parseEmbeddedComments(issue.Fields["comment"])
+			comments = latestCommentsDesc(embedded, issuePreviewCommentLimit)
+		}
+		parts = append(parts, js.formatIssueView(issue.Key, issue.Fields, fields, comments, totalComments, nil))
 	}
 
 	header := fmt.Sprintf("Found %d issue(s), hasMore=%t\n\n", len(issues), hasMore)
@@ -550,30 +494,35 @@ func (js *JiraServer) searchIssues(req guest.CallRequest) guest.CallToolResponse
 }
 
 func formatSearchIssuesArtifact(jql string, issues []apiIssue, hasMore bool) guest.CallToolResponse {
+	normalized := make([]apiIssue, len(issues))
+	for i, issue := range issues {
+		normalized[i] = normalizeIssueForArtifact(issue)
+	}
+
 	rawJSON, err := json.MarshalIndent(map[string]any{
 		"jql":      jql,
-		"count":    len(issues),
+		"count":    len(normalized),
 		"has_more": hasMore,
-		"issues":   issues,
+		"issues":   normalized,
 	}, "", "  ")
 	if err != nil {
 		return guest.ErrorResult(err.Error())
 	}
 
 	var b strings.Builder
-	fmt.Fprintf(&b, "Found %d issue(s), hasMore=%t\n", len(issues), hasMore)
-	shown := min(len(issues), 10)
-	for _, issue := range issues[:shown] {
+	fmt.Fprintf(&b, "Found %d issue(s), hasMore=%t\n", len(normalized), hasMore)
+	shown := min(len(normalized), 10)
+	for _, issue := range normalized[:shown] {
 		summary := mapString(issue.Fields, "summary")
 		status := nestedString(issue.Fields, "status", "name")
 		fmt.Fprintf(&b, "- %s: [%s] %s\n", issue.Key, status, summary)
 	}
-	if shown < len(issues) {
-		fmt.Fprintf(&b, "... and %d more (full list in search_issues.json artifact)", len(issues)-shown)
+	if shown < len(normalized) {
+		fmt.Fprintf(&b, "... and %d more (full list in search_issues.json artifact)", len(normalized)-shown)
 	}
 
 	art := guest.DataArtifact("search_issues.json", "application/json", string(rawJSON), map[string]string{
-		"count":    strconv.Itoa(len(issues)),
+		"count":    strconv.Itoa(len(normalized)),
 		"has_more": strconv.FormatBool(hasMore),
 	})
 	return guest.TextResultWithArtifacts(strings.TrimRight(b.String(), "\n"), art)
@@ -584,11 +533,8 @@ func (js *JiraServer) listFields(req guest.CallRequest) guest.CallToolResponse {
 	query = strings.ToLower(strings.TrimSpace(query))
 	customOnly := req.Bool("customOnly", false)
 
-	fields, resp, err := js.client.Field.GetListWithContext(context.Background())
-	if resp != nil && resp.Body != nil {
-		_ = resp.Body.Close()
-	}
-	if err != nil {
+	var fields []apiField
+	if _, err := js.doJSON(context.Background(), http.MethodGet, "rest/api/3/field", nil, &fields); err != nil {
 		return guest.Errorf("failed to list fields: %v", err)
 	}
 
@@ -715,30 +661,46 @@ func registerJiraTools(s *guest.Server, h *jiraHolder) {
 
 	s.AddTool(guest.ToolSpec{
 		Name:        "get_issue",
-		Description: "Get issue details by issue key",
+		Description: "Get issue details by issue key (REST API v3, Markdown description/comments, links, subtasks, optional MR/PR info)",
 		Scopes:      []string{"issues:read"},
 		InputSchema: guest.ObjectSchema(map[string]guest.PropertySchema{
-			"issueKey": guest.StringProp("Issue key (e.g., 'FP-123', 'PROJECT-456')", true),
+			"issueKey":       guest.StringProp("Issue key (e.g., 'ENG-123', 'PROJ-42')", true),
+			"fields":         guest.StringProp("Optional comma/space-separated field IDs to return instead of defaults (supports *navigable, *all, -comment)"),
+			"includeDevInfo": guest.BoolProp("Include linked MRs/PRs from Jira dev-status and remote links (default true)"),
 		}),
 	}, h.wrap((*JiraServer).getIssue))
 
 	s.AddTool(guest.ToolSpec{
 		Name:        "get_issues",
-		Description: "Get details for multiple issues by their keys",
+		Description: "Get details for multiple issues by their keys using REST API v3 bulkfetch with per-issue GET fallback",
 		Scopes:      []string{"issues:read"},
 		InputSchema: guest.ObjectSchema(map[string]guest.PropertySchema{
-			"issueKeys": guest.StringProp("Issue keys separated by spaces or commas", true),
+			"issueKeys":      guest.StringProp("Issue keys separated by spaces or commas", true),
+			"fields":         guest.StringProp("Optional comma/space-separated field IDs to return instead of defaults (supports *navigable, *all, comment)"),
+			"includeDevInfo": guest.BoolProp("Include linked MRs/PRs for each issue (default false)"),
 		}),
 	}, h.wrap((*JiraServer).getIssues))
 
 	s.AddTool(guest.ToolSpec{
-		Name:        "search_issues",
-		Description: "Search Jira issues using JQL via the enhanced Cloud search API",
+		Name:        "get_comments",
+		Description: "Get paginated comments for a Jira issue in Markdown format",
 		Scopes:      []string{"issues:read"},
 		InputSchema: guest.ObjectSchema(map[string]guest.PropertySchema{
-			"jql":        guest.StringProp("JQL query, e.g. project = FP AND status = \"In Progress\"", true),
-			"maxResults": guest.StringProp("Maximum issues to return (default 50, max 1000)"),
-			"fields":     guest.StringProp("Optional extra field ids to include (comma/space-separated)"),
+			"issueKey":   guest.StringProp("Issue key (e.g., 'ENG-123')", true),
+			"startAt":    guest.IntProp("Pagination offset (default 0, min 0)"),
+			"maxResults": guest.IntProp("Maximum comments per page (default 20, range 1..100)"),
+			"orderBy":    guest.StringProp("Sort order: '-created' (newest first, default) or 'created' (oldest first)"),
+		}),
+	}, h.wrap((*JiraServer).getComments))
+
+	s.AddTool(guest.ToolSpec{
+		Name:        "search_issues",
+		Description: "Search Jira issues using JQL via the enhanced Cloud search API v3 (Markdown ADF rendering)",
+		Scopes:      []string{"issues:read"},
+		InputSchema: guest.ObjectSchema(map[string]guest.PropertySchema{
+			"jql":        guest.StringProp("JQL query, e.g. project = ENG AND status = \"In Progress\"", true),
+			"maxResults": guest.IntProp("Maximum issues to return (default 50, max 1000)"),
+			"fields":     guest.StringProp("Optional comma/space-separated field IDs to return instead of defaults (supports *navigable, *all, issuelinks, subtasks, comment)"),
 		}),
 	}, h.wrap((*JiraServer).searchIssues))
 

@@ -3,7 +3,7 @@ type: Index
 title: "mcp-wasi Knowledge Graph Index"
 status: active
 created_at: 2026-12-14
-updated_at: 2026-12-24
+updated_at: 2026-12-28
 tags: [index, okf, mcp-wasi]
 ---
 
@@ -33,6 +33,7 @@ tags: [index, okf, mcp-wasi]
 - [ADR-012: Сохранение результатов MCP-тулов в файлы и артефакты (Zero-FS Hybrid Spill, MCP Resource Fallback и Dual-Mode совместимость)](./_topics/adr-012-artifact-spill-and-file-offload.md)
 - [ADR-013: Декларативный HITL-гейт в `policy.yaml` (`tools.approval_scopes` / `tools.approval_tools`)](./_topics/adr-013-declarative-policy-hitl-gate.md)
 - [ADR-014: Потоковое чтение HTTP-ответов в Tool ABI v1 (`http_open` / `http_read` / `http_close`)](./_topics/adr-014-streaming-http-response-abi.md)
+- [ADR-015: Унификация чтения `examples/jira-mcp` на Jira REST API v3 (`ADF → Markdown`, комментарии, связи, `bulkfetch` и `dev-status`)](./_topics/adr-015-jira-mcp-v3-adf-comments-links-devstatus.md)
 - [Анализ эталонных серверов `mcp-servers-go` и план портирования `confl-mcp` / `jira-mcp`](./_topics/reference-mcp-servers-analysis.md)
 
 ## Спецификации и задачи (`_requirements/`)
@@ -100,3 +101,4 @@ tags: [index, okf, mcp-wasi]
   - [TASK-049](./_requirements/docs/TASK-049.md) `[P1]` — `pkg/abi`, `internal/wasmlint`, `internal/httpbridge` и `internal/runtime`: ABI, валидатор, 64 KiB backpressure pump, 3 таймаута и per-call таблица потоков
   - [TASK-050](./_requirements/docs/TASK-050.md) `[P1]` — `sdk/guest` и `sdk/guest/wasmhttp`: `OpenHTTP`/`HTTPStream`, `ErrReadTimeout`, автоматический стриминг в `wasmhttp` с fallback и тесты
   - [TASK-051](./_requirements/docs/TASK-051.md) `[P1]` — `pkg/engine` / `internal/updater`, `evil-module`, E2E-матрица (`tests/e2e/http_streaming_test.go`), `README.md` и Quality Gate
+- **[REQ-017](./_requirements/docs/REQ-017.md)** `[P1]` — Модернизация `examples/jira-mcp`: Jira REST API v3, `ADF → Markdown`, комментарии (`get_comments`), связи (`issuelinks` / `subtasks`), `bulkfetch`, заменяющий `fields` и `dev-status`

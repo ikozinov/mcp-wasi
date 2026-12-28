@@ -7,11 +7,12 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net/http"
+	"net/url"
 	"strings"
 	"sync"
 	"time"
-
-	"github.com/google/uuid"
+	"uuid"
 
 	"github.com/ikozinov/mcp-wasi/sdk/guest"
 )
@@ -39,7 +40,7 @@ func newAttachmentStore() *attachmentStore {
 }
 
 func (s *attachmentStore) put(data []byte, filename, mimeType string) (token string, expiresAt time.Time) {
-	token = uuid.NewString()
+	token = uuid.New().String()
 	expiresAt = time.Now().Add(attachmentTTL)
 	s.mu.Lock()
 	s.cleanupExpiredLocked()
@@ -187,14 +188,9 @@ func formatAttachmentMap(m map[string]any) string {
 }
 
 func (js *JiraServer) fetchAttachmentMeta(ctx context.Context, attachmentID string) (*attachmentMeta, error) {
-	path := "rest/api/3/attachment/" + attachmentID
-	req, err := js.client.NewRequestWithContext(ctx, "GET", path, nil)
-	if err != nil {
-		return nil, fmt.Errorf("failed to create attachment meta request: %w", err)
-	}
+	path := "rest/api/3/attachment/" + url.PathEscape(attachmentID)
 	var meta attachmentMeta
-	_, err = js.client.Do(req, &meta)
-	if err != nil {
+	if _, err := js.doJSON(ctx, http.MethodGet, path, nil, &meta); err != nil {
 		return nil, fmt.Errorf("failed to fetch attachment metadata: %w", err)
 	}
 	if meta.ID == "" {
@@ -204,16 +200,20 @@ func (js *JiraServer) fetchAttachmentMeta(ctx context.Context, attachmentID stri
 }
 
 func (js *JiraServer) downloadAttachmentBytes(ctx context.Context, attachmentID string) ([]byte, string, error) {
-	path := "rest/api/3/attachment/content/" + attachmentID
-	req, err := js.client.NewRequestWithContext(ctx, "GET", path, nil)
+	path := "rest/api/3/attachment/content/" + url.PathEscape(attachmentID)
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, js.endpointURL(path), nil)
 	if err != nil {
 		return nil, "", fmt.Errorf("failed to create attachment content request: %w", err)
 	}
-	resp, err := js.client.Do(req, nil)
+	resp, err := js.httpClient.Do(req)
 	if err != nil {
 		return nil, "", fmt.Errorf("failed to download attachment: %w", err)
 	}
 	defer func() { _ = resp.Body.Close() }()
+
+	if resp.StatusCode < http.StatusOK || resp.StatusCode >= http.StatusMultipleChoices {
+		return nil, "", fmt.Errorf("failed to download attachment: HTTP %d", resp.StatusCode)
+	}
 
 	limited := io.LimitReader(resp.Body, js.attachmentMaxBytes+1)
 	data, err := io.ReadAll(limited)

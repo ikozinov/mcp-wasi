@@ -3,11 +3,31 @@ type: Log
 title: "mcp-wasi Architecture & Specification Changelog"
 status: active
 created_at: 2026-12-14
-updated_at: 2026-12-25
+updated_at: 2026-12-28
 tags: [changelog, decisions, history]
 ---
 
 # Changelog — `mcp-wasi`
+
+## 2026-12-28 (Доработка #23) — Удаление зависимости `go-jira` из `examples/jira-mcp`
+
+- Полностью удалена зависимость `github.com/andygrunwald/go-jira` и её транзитивные пакеты, а `github.com/google/uuid` заменён на встроенный пакет `uuid` из stdlib Go 1.27 (`uuid.New().String()`); `examples/jira-mcp/go.mod` теперь содержит только `github.com/ikozinov/mcp-wasi` (zero external deps).
+- `*jira.Client` заменён на тонкий `doJSON` поверх `wasmhttp.NewClient`; `create_issue` (с `textToADF` и резолвом `assignee` по email), `get_user` (`/rest/api/3/user/search`), `list_fields` (`/rest/api/3/field`) и `attachments.go` переведены на прямые вызовы REST API v3.
+- `dist/jira-mcp.wasm` уменьшился с `12 813 148` до `12 555 528` байт (`-258 KB`); пройдены `go test -race ./examples/jira-mcp/...`, `golangci-lint` (`0 issues`) и E2E (`TestE2EArtifactSpillConformanceMatrix`, `TestE2EPilotsRunSingleStdio`, `TestE2EPilotsServeGatewayStreamableHTTP`, `TestE2EConflAndJiraToolScopesModes`).
+
+## 2026-12-28 (Доработка #22) — Реализация модернизации `examples/jira-mcp` (`ADR-015`, `REQ-017`)
+
+- Выполнена и верифицирована модернизация `examples/jira-mcp` по [REQ-017](./_requirements/docs/REQ-017.md) ([ADR-015](./_topics/adr-015-jira-mcp-v3-adf-comments-links-devstatus.md)) без изменений `manifest.yaml` и `go.mod`:
+  - Добавлены `adf.go` (автономный `ADF → Markdown` конвертер, исправлена двойная индентация вложенных списков, нормализация ADF-полей и `comment` для артефакта `search_issues.json`), `comments.go` (`get_comments` с пагинацией и сортировкой `-created`/`created`, превью последних 5 комментариев с fallback при `total > len(comments)`), `devinfo.go` (`/rest/dev-status/latest/issue/{summary,detail}` + `remotelink` с дедупликацией по URL и graceful degradation на `403`/`404`) и `format.go` (заменяющая семантика `fields`, динамический рендеринг, `issuelinks`/`subtasks`, форматирование Sprint/User/Option/ADF).
+  - Обновлён `main.go` (REST API v3 для `get_issue`, `get_issues` через `bulkfetch` батчами `<= 100` с fallback на `404`/`405`, `search_issues` с заменяющим `fields`, регистрация `get_comments`), добавлены тесты `adf_test.go` и `jira_test.go`, обновлены `tests/e2e/pilots_test.go` и `tests/e2e/scopes_test.go` (`jira_ro`: 7 тулов, `jira_rw`: 8 тулов).
+  - Пройдены: `go test -race ./examples/jira-mcp/...`, `GOOS=wasip1 GOARCH=wasm go build -buildmode=c-shared -o dist/jira-mcp.wasm ./examples/jira-mcp`, `golangci-lint` (`0 issues`), и E2E-тесты (`TestE2EArtifactSpillConformanceMatrix`, `TestE2EPilotsRunSingleStdio`, `TestE2EPilotsServeGatewayStreamableHTTP`, `TestE2EConflAndJiraToolScopesModes`).
+
+## 2026-12-28 (Доработка #21) — Спецификация и ADR модернизации `examples/jira-mcp` (`ADR-015`, `REQ-017`)
+
+- Подготовлены [ADR-015](./_topics/adr-015-jira-mcp-v3-adf-comments-links-devstatus.md) и черновик спецификации [REQ-017](./_requirements/docs/REQ-017.md) (на ревью, без изменений кода и `manifest.yaml`):
+  - **Единый Jira REST API v3:** перевод `get_issue`, `get_issues` (`POST /rest/api/3/issue/bulkfetch` батчами `<= 100` с fallback на одиночные `GET` при `404`/`405`), `get_comments` и `remotelink` на v3; сохранение `create_issue`, `get_user`, `list_fields` на `go-jira`.
+  - **Zero-dep `ADF → Markdown`:** автономный `adf.go` внутри `examples/jira-mcp`, преобразование текстовых ответов и нормализация ADF-полей и `comment` внутри артефакта `search_issues.json` без изменения верхнеуровневого JSON-контракта (`TC-EX-07`).
+  - **Комментарии, связи, `fields` и `dev-status`:** новый тул `get_comments` (`issues:read`, пагинация, `-created` по умолчанию) и превью последних 5 комментариев в `get_issue` (с fallback-запросом при `total > len(comments)`), `issuelinks` и `subtasks` по умолчанию в `get_issue`/`get_issues`, единая заменяющая семантика `fields` во всех трёх тулах с динамическим рендерингом (breaking change для `search_issues.fields`), объединение `/rest/dev-status/latest/issue/{summary,detail}` и `remotelink` с дедупликацией по URL и флагом `includeDevInfo`.
 
 ## 2026-12-25 (Доработка #20) — Реализация потокового чтения HTTP-ответов в Tool ABI v1 (`REQ-016`: `TASK-049`..`TASK-051`)
 
